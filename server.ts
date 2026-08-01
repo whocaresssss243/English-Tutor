@@ -6,14 +6,10 @@ import { GoogleGenAI, Modality } from "@google/genai";
 
 import { initAuth, rateLimit, requireAuth, type AuthedRequest } from "./server/auth";
 import {
-  DEEP_THINKING_BUDGET,
   EVALUATION_SCHEMA,
-  QUICK_EVALUATION_SCHEMA,
-  QUICK_THINKING_BUDGET,
+  EVALUATION_THINKING_BUDGET,
   buildEvaluationPrompt,
-  buildQuickEvaluationPrompt,
   normalizeEvaluation,
-  normalizeQuickEvaluation,
 } from "./src/pedagogy/evaluation";
 import { computeMetrics, isGradeable, toTurns } from "./src/pedagogy/metrics";
 import { TUTOR_TOOLS } from "./src/pedagogy/tools";
@@ -156,87 +152,28 @@ async function startServer() {
   );
 
   /**
-   * Fast scorecard. This is the ONLY evaluation call the learner waits on, so
-   * it is kept deliberately minimal: a small schema, a short prompt, and no
-   * reasoning budget. Everything expensive lives in /api/evaluate, which the
-   * client fires in parallel and never blocks the UI on.
-   */
-  app.post(
-    "/api/evaluate/quick",
-    requireAuth(),
-    rateLimit("evaluate"),
-    async (req: AuthedRequest, res) => {
-      if (!API_KEY) {
-        res.status(503).json({ error: "not_configured" });
-        return;
-      }
-
-      const { turns, priorLevel, priorProficiencyIndex } = req.body ?? {};
-      if (!Array.isArray(turns)) {
-        res.status(400).json({ error: "missing_turns" });
-        return;
-      }
-
-      const normalizedTurns = toTurns(
-        turns
-          .filter((t: unknown): t is { role: string; content: string } =>
-            Boolean(t && typeof (t as { content?: unknown }).content === "string"),
-          )
-          .slice(0, 2000),
-      );
-      const metrics = computeMetrics(normalizedTurns);
-      const priorIndex = Number(priorProficiencyIndex) || 35;
-
-      if (!isGradeable(metrics)) {
-        res.json({
-          evaluation: normalizeQuickEvaluation(
-            { gradeable: false, not_gradeable_reason: "Not enough speech to assess." },
-            priorIndex,
-          ),
-          metrics,
-        });
-        return;
-      }
-
-      const transcript = normalizedTurns
-        .map((t) => `${t.role === "user" ? "LEARNER" : "TUTOR"}: ${t.content}`)
-        .join("\n")
-        .slice(0, MAX_TRANSCRIPT_CHARS);
-
-      try {
-        const response = await ai.models.generateContent({
-          model: EVALUATION_MODEL,
-          config: {
-            temperature: 0,
-            responseMimeType: "application/json",
-            responseSchema: QUICK_EVALUATION_SCHEMA,
-            thinkingConfig: { thinkingBudget: QUICK_THINKING_BUDGET },
-          },
-          contents: buildQuickEvaluationPrompt({
-            transcript,
-            metrics,
-            priorLevel: typeof priorLevel === "string" ? priorLevel : "A2",
-            priorProficiencyIndex: priorIndex,
-          }),
-        });
-
-        res.json({
-          evaluation: normalizeQuickEvaluation(parseJsonLoosely(response.text ?? ""), priorIndex),
-          metrics,
-        });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error("[evaluate/quick] failed:", message);
-        res.status(502).json({ error: "evaluation_failed", message });
-      }
-    },
-  );
-
-  /**
-   * Deep analysis: every error, review outcomes, vocabulary, next focus. This
-   * is what keeps improving the learner across future conversations, and it is
-   * the expensive half — so the client fires it in the background and the
-   * learner never waits on it.
+   * Score a finished session. ONE call, not two.
+   *
+   * This used to be split into a fast learner-facing pass and a slow
+   * background pass, fired in parallel, so the scorecard could appear in ~2s
+   * instead of ~5s. Reverted: the free tier caps this evaluation model at 20
+   * requests/day, so two calls per conversation meant 10 conversations/day —
+   * the owner correctly wanted 20, i.e. one call per conversation, and was
+   * explicit that a several-second wait for the full scorecard is an
+   * acceptable trade for that.
+   *
+   * A cleaner fix — route the fast pass to gemini-3.1-flash-lite, which has
+   * its own separate free-tier quota (500 requests/day, confirmed via the
+   * project's live quota config, not the 20/day this model shares) — was
+   * investigated and is quota-viable, but this project's spend cap was
+   * exhausted mid-session and blocked verifying flash-lite's output quality
+   * and consistency against this model on a real transcript. Shipping an
+   * unverified model for a user-facing judgment call, on a day already full
+   * of regressions from under-verified changes, was the wrong call. If
+   * revisited: benchmark flash-lite's CEFR placement against this model on
+   * the same transcript BEFORE routing any real traffic to it — a quick
+   * result that disagrees with the deep one moments later is worse than no
+   * quick result at all.
    */
   app.post(
     "/api/evaluate",
@@ -321,7 +258,7 @@ async function startServer() {
             // Without this cap, measured latency on a real 12-minute
             // transcript was 217.5s. With it, 5.0s. See the constant's
             // definition for the full measurements.
-            thinkingConfig: { thinkingBudget: DEEP_THINKING_BUDGET },
+            thinkingConfig: { thinkingBudget: EVALUATION_THINKING_BUDGET },
           },
           contents: buildEvaluationPrompt({
             transcript,

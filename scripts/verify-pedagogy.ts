@@ -16,11 +16,7 @@ import {
   selectReviewQueue,
 } from '../src/pedagogy/srs';
 import { computeMetrics, derivedFluencyScore, isGradeable } from '../src/pedagogy/metrics';
-import {
-  DEEP_THINKING_BUDGET,
-  QUICK_EVALUATION_SCHEMA,
-  QUICK_THINKING_BUDGET,
-} from '../src/pedagogy/evaluation';
+import { EVALUATION_THINKING_BUDGET } from '../src/pedagogy/evaluation';
 import { applyEvaluation, defaultLearnerModel, hydrate, localDay } from '../src/pedagogy/learner';
 import { indexToCefr, isWorthCorrecting } from '../src/pedagogy/cefr';
 import type { EvaluatedError, EvaluationResult, SkillScores } from '../src/pedagogy/types';
@@ -405,32 +401,29 @@ section('Robustness');
 // ------------------------------------------------ evaluation latency guards
 section('Evaluation latency guards');
 {
-  // These are regression guards for a defect that made the product unusable:
-  // with the model's default (unbounded) reasoning budget, one evaluation of a
-  // real 12-minute transcript took 217.5 SECONDS. The learner stared at a
-  // spinner for three and a half minutes after every single conversation.
+  // Regression guard for a defect that made the product unusable: with the
+  // model's default (unbounded) reasoning budget, one evaluation of a real
+  // 12-minute transcript took 217.5 SECONDS. The learner stared on a spinner
+  // for three and a half minutes after every conversation.
   //
-  // Latency itself cannot be asserted here (it needs a live API call), but the
-  // *cause* can be: if either budget is ever unset or raised without thought,
-  // these fail loudly instead of the regression reaching a learner.
+  // Latency itself cannot be asserted here (it needs a live API call), but
+  // the *cause* can be: if this budget is ever unset or raised without
+  // thought, this fails loudly instead of the regression reaching a learner.
+  //
+  // This used to be two budgets (a free quick pass plus a capped deep one,
+  // fired in parallel) so the visible wait was ~2s instead of ~5s. Reverted
+  // to a single call: the free tier caps this model at 20 requests/day, so
+  // two calls per conversation meant 10 conversations/day. The owner wanted
+  // 20 conversations/day and was explicit that a several-second wait for the
+  // full scorecard is worth that trade. See evaluation.ts and server.ts for
+  // the fuller account, including a two-model split that was investigated
+  // (a separate-quota model for the fast pass) but not shipped, because the
+  // project's spend cap blocked verifying that model's output quality before
+  // routing any real traffic to it.
   check(
-    'the quick path — the only one a learner waits on — disables thinking entirely',
-    QUICK_THINKING_BUDGET === 0,
-    `got ${QUICK_THINKING_BUDGET}`,
-  );
-  check(
-    'the deep path caps thinking rather than leaving it unbounded',
-    DEEP_THINKING_BUDGET > 0 && DEEP_THINKING_BUDGET <= 2048,
-    `got ${DEEP_THINKING_BUDGET} (unbounded/large budgets cost minutes, not seconds)`,
-  );
-  check(
-    'the quick schema stays small — it must not grow into a second deep pass',
-    Object.keys(QUICK_EVALUATION_SCHEMA.properties ?? {}).length <= 8,
-    `got ${Object.keys(QUICK_EVALUATION_SCHEMA.properties ?? {}).length} properties`,
-  );
-  check(
-    'the quick schema never asks for per-error analysis (that is the deep pass)',
-    !('errors' in (QUICK_EVALUATION_SCHEMA.properties ?? {})),
+    'evaluation thinking is capped, never left unbounded',
+    EVALUATION_THINKING_BUDGET > 0 && EVALUATION_THINKING_BUDGET <= 2048,
+    `got ${EVALUATION_THINKING_BUDGET} (unbounded/large budgets cost minutes, not seconds)`,
   );
 }
 
