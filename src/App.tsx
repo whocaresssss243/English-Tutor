@@ -54,6 +54,7 @@ export default function App() {
   const [learner, setLearner] = useState<LearnerModel | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
+  const [sessionActive, setSessionActive] = useState(false);
 
   const [evaluating, setEvaluating] = useState(false);
   const [summary, setSummary] = useState<{
@@ -394,6 +395,7 @@ export default function App() {
             onTurn={handleTurn}
             onSessionEnd={handleSessionEnd}
             onOpenSettings={() => setSettingsOpen(true)}
+            onLiveChange={setSessionActive}
             busy={evaluating}
           />
         ) : (
@@ -409,7 +411,7 @@ export default function App() {
         <SettingsModal
           learner={learner}
           saving={savingSettings}
-          sessionActive={false}
+          sessionActive={sessionActive}
           onClose={() => setSettingsOpen(false)}
           onSave={handleSaveSettings}
         />

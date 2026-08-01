@@ -143,6 +143,12 @@ export function History({ learner }: { learner: LearnerModel | null }) {
   const [selectedDay, setSelectedDay] = useState<string>(() => localDay());
   const [currentMonthDate, setCurrentMonthDate] = useState(new Date());
   const [loading, setLoading] = useState(true);
+  // Distinct from "sessions is empty": a read failure must never render the
+  // same as a genuinely new learner with no history, or a Firestore outage
+  // looks identical to "you haven't practised yet" — the one case where that
+  // silence is actively harmful, since it could discourage someone who has
+  // in fact been showing up.
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     const uid = auth.currentUser?.uid;
@@ -165,10 +171,12 @@ export function History({ learner }: { learner: LearnerModel | null }) {
 
         rows.sort((a, b) => b.createdAt - a.createdAt);
         setSessions(rows);
+        setLoadError(null);
         setLoading(false);
       },
       (err) => {
         console.error('Could not load sessions', err);
+        setLoadError(err instanceof Error ? err.message : String(err));
         setLoading(false);
       },
     );
@@ -238,6 +246,20 @@ export function History({ learner }: { learner: LearnerModel | null }) {
     return (
       <div className="flex-1 flex items-center justify-center">
         <Loader2 className="size-8 text-indigo-400 animate-spin" />
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="flex-1 flex items-center justify-center p-6">
+        <div className="max-w-sm text-center space-y-2 bg-white border border-amber-200 rounded-3xl p-6">
+          <p className="font-bold text-slate-800">Could not load your progress</p>
+          <p className="text-sm text-slate-500">
+            This is a connection problem, not a sign you have no history. Check your connection
+            and reopen this tab.
+          </p>
+        </div>
       </div>
     );
   }

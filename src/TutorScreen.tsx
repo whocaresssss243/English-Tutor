@@ -48,6 +48,10 @@ export interface TutorScreenProps {
     reviewQueue: ErrorItem[];
   }) => Promise<void>;
   onOpenSettings: () => void;
+  /** Fired whenever a live conversation starts or ends, so a parent (e.g. the
+   * settings dialog's "applies to your next conversation" notice) can reflect
+   * whether one is actually in progress rather than assuming it never is. */
+  onLiveChange?: (live: boolean) => void;
   busy: boolean;
 }
 
@@ -58,6 +62,7 @@ export function TutorScreen({
   onTurn,
   onSessionEnd,
   onOpenSettings,
+  onLiveChange,
   busy,
 }: TutorScreenProps) {
   const [state, setState] = useState<SessionState>('idle');
@@ -93,6 +98,10 @@ export function TutorScreen({
     }, 1000);
     return () => clearInterval(id);
   }, [isLive]);
+
+  useEffect(() => {
+    onLiveChange?.(isLive);
+  }, [isLive, onLiveChange]);
 
   useEffect(() => {
     transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -197,6 +206,19 @@ export function TutorScreen({
       // every time a connection failed.
       startedAtRef.current = Date.now();
       sessionIdRef.current = await onSessionStart();
+
+      // onSessionStart() swallows its own Firestore error and returns null
+      // rather than throwing, deliberately — a write hiccup here shouldn't
+      // abort a conversation that's already connected and working. But
+      // silently continuing left the learner with no way to know that this
+      // specific session's transcript and history entry will not be saved
+      // (their overall level and streak still update fine at the end, since
+      // that write does not depend on this record). Say so.
+      if (!sessionIdRef.current) {
+        setNotice(
+          "We couldn't start a record for this conversation, so today's transcript won't be saved — but it will still count toward your level and streak.",
+        );
+      }
     } catch (err) {
       sessionRef.current = null;
       await session.stop().catch(() => undefined);

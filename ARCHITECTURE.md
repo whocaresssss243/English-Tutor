@@ -4,6 +4,11 @@ A live voice English tutor. The learner talks to "Mohi" in real time; Mohi
 adapts to their level, corrects selectively, and remembers what they are working
 on between conversations.
 
+Review and audit findings for this product accumulate in
+[`docs/AUDIT_LEDGER.md`](docs/AUDIT_LEDGER.md) — check it before any
+launch/closure verdict, and fold new findings in there rather than leaving
+them only in a PR description.
+
 ## The shape of the system
 
 ```
@@ -132,6 +137,24 @@ refuse requests when `NODE_ENV=production`.
    learner model lives at a new path. If the client ships first, every
    evaluation write is rejected and sessions sit on "Scoring…" forever.
 2. Then the app.
+
+## Failure visibility
+
+Three places where a failure is deliberately *not* fatal to the conversation,
+and what tells the learner about it instead — see `docs/AUDIT_LEDGER.md`
+(F-001..F-003) for the full reasoning:
+
+- **History fails to load**: shown as its own "could not load your progress"
+  screen, never as an empty calendar — a read failure and a genuinely new
+  account must not look the same.
+- **A conversation's session record fails to create**: the conversation
+  proceeds (aborting a working voice session over a Firestore hiccup would be
+  worse), but a banner tells the learner this specific transcript won't be
+  saved. Their overall level and streak are unaffected either way, since that
+  update does not depend on the per-session record.
+- **Settings edited mid-conversation**: the dialog now knows whether a
+  session is actually live (`TutorScreen`'s `onLiveChange` prop) and warns
+  that changes apply next time, rather than assuming one is never in progress.
 
 ## Data model
 
