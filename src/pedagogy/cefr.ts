@@ -167,3 +167,55 @@ export function isWorthCorrecting(errorLevel: CefrLevel, learnerLevel: CefrLevel
  * feel patronising, and the estimate converges within 2-3 sessions anyway.
  */
 export const DEFAULT_PROFICIENCY_INDEX = 35;
+
+/**
+ * Learner-facing framing of the same six bands.
+ *
+ * CEFR_PROFILES above is the accurate, exam-anchored scale — it drives every
+ * scoring calculation and never changes. This is a separate, purely
+ * presentational layer: what a learner who has never heard of CEFR sees when
+ * they look at their own progress. "B1" says nothing to most people; "Building
+ * Confidence, 54/100" says exactly where they stand and that they are moving
+ * forward. The 0-100 index is what actually communicates progress within a
+ * band — the label communicates what that number *means*.
+ *
+ * Deliberately framed as a journey (each name implies the one after it), never
+ * as a judgment — there is no "bad" label here, including at A1.
+ */
+export interface FriendlyLevel {
+  /** Short — this is what appears next to the score everywhere in the app. */
+  label: string;
+  /** One plain sentence, no jargon, no comparison to other people. */
+  description: string;
+}
+
+export const FRIENDLY_LEVELS: Record<CefrLevel, FriendlyLevel> = {
+  A1: {
+    label: 'Just Starting',
+    description: "You're learning the basics — everyday words and short, simple sentences.",
+  },
+  A2: {
+    label: 'Getting Comfortable',
+    description: 'You can talk about familiar things like your day, your family, and your routine.',
+  },
+  B1: {
+    label: 'Building Confidence',
+    description: 'You can hold a real conversation, explain your opinion, and tell a short story.',
+  },
+  B2: {
+    label: 'Speaking Well',
+    description: "You're clear and fluent in most everyday and work situations.",
+  },
+  C1: {
+    label: 'Very Fluent',
+    description: 'You speak naturally and precisely, close to how a native speaker would.',
+  },
+  C2: {
+    label: 'Mastery',
+    description: 'Your spoken English is as strong and natural as a native speaker\'s.',
+  },
+};
+
+export function friendlyLevel(level: CefrLevel): FriendlyLevel {
+  return FRIENDLY_LEVELS[level];
+}

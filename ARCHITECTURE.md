@@ -107,6 +107,15 @@ affect the score** — the previous absolute-deduction rubric meant a learner wh
 practised for twenty minutes scored far below one who practised for three, at
 identical ability.
 
+**The CEFR scale (`CEFR_PROFILES` in `cefr.ts`) is accurate but not what learners
+see.** A separate presentational layer, `FRIENDLY_LEVELS`, maps each band to a
+plain-language name and one-line description ("Building Confidence" instead of
+"B1") — `LevelBadge` renders this by default, with the CEFR code kept as small
+secondary text. Never let this layer influence scoring; it exists purely so
+someone who has never heard of CEFR can read their own progress. Admin-facing
+surfaces (`AdminPanel.tsx`) intentionally keep raw CEFR, since an operator
+comparing learners benefits from the standard, exam-recognised scale.
+
 ### 5. Evaluation is split by urgency, and thinking budgets are explicit
 
 Two calls, fired in parallel when a conversation ends:

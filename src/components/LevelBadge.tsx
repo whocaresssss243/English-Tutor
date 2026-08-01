@@ -1,17 +1,24 @@
 import { cn } from '../lib/utils';
-import { CEFR_PROFILES } from '../pedagogy/cefr';
+import { CEFR_PROFILES, friendlyLevel } from '../pedagogy/cefr';
 import type { CefrLevel } from '../pedagogy/types';
 
 /**
- * Displays proficiency as a CEFR band.
+ * Displays proficiency in plain language, not exam jargon.
  *
- * The old UI rendered the score as "78%", which is a category error with real
- * consequences. A proficiency estimate is not a percentage of anything — there
- * is no total to be 78% of. Learners read "41%" as "I failed", when 41 is
- * solidly B1: an ordinary, genuinely useful level of English that takes most
- * people a year or more to reach. Showing a band with its name says something
- * true and something the learner can be proud of; the number is kept as a
- * secondary, clearly-labelled index for tracking movement.
+ * Two layers, and they are not the same thing:
+ *   - CEFR_PROFILES (in cefr.ts) is the accurate scale. It drives the tutor's
+ *     register, the correction filter, and every scoring calculation. It never
+ *     changes and nothing here touches it.
+ *   - What is SHOWN to a learner is a separate, friendly framing:
+ *     "Building Confidence — 54/100" instead of "B1 Intermediate". Someone
+ *     who has never taken an English exam does not know what "B1" means, and
+ *     a raw number alone reads as a percentage/grade ("41% — I failed") when
+ *     41 is in fact a solid, ordinary level that takes most people a year or
+ *     more to reach. The friendly label says what the number means; the
+ *     number says how far they've come.
+ *
+ * The CEFR code is kept as small, secondary text — useful to the minority of
+ * learners who recognise it from IELTS/other exams, never the headline.
  */
 
 const BAND_STYLES: Record<CefrLevel, string> = {
@@ -27,14 +34,15 @@ export function LevelBadge({
   level,
   index,
   size = 'md',
-  showName = true,
+  showCefr = true,
 }: {
   level: CefrLevel;
   index?: number;
   size?: 'sm' | 'md' | 'lg';
-  showName?: boolean;
+  /** The small secondary "B1" tag. Off for the tightest spaces (e.g. calendar cells). */
+  showCefr?: boolean;
 }) {
-  const profile = CEFR_PROFILES[level];
+  const friendly = friendlyLevel(level);
   return (
     <div
       className={cn(
@@ -45,23 +53,39 @@ export function LevelBadge({
         size === 'lg' && 'px-5 py-2.5 text-lg',
       )}
     >
-      <span className="tracking-wide">{level}</span>
-      {showName && <span className="font-medium opacity-80">{profile.name}</span>}
+      <span>{friendly.label}</span>
       {typeof index === 'number' && (
         <span className="opacity-60 font-medium tabular-nums">{Math.round(index)}/100</span>
+      )}
+      {showCefr && (
+        <span
+          className="opacity-40 font-medium tracking-wide"
+          title={`${CEFR_PROFILES[level].name} on the CEFR scale, the standard used by IELTS and similar exams`}
+        >
+          · {level}
+        </span>
       )}
     </div>
   );
 }
 
-/** Progress toward the next band, so learners can see movement inside a band. */
+/** One plain sentence explaining what the current level means. */
+export function LevelDescription({ level }: { level: CefrLevel }) {
+  return <p className="text-sm text-slate-600 leading-relaxed">{friendlyLevel(level).description}</p>;
+}
+
+/** Progress toward the next level, so learners can see movement inside a band. */
 export function LevelProgress({ index }: { index: number }) {
   const levels = Object.values(CEFR_PROFILES);
   const current = levels.filter((l) => index >= l.indexFloor).pop() ?? levels[0];
   const next = levels.find((l) => l.indexFloor > current.indexFloor);
 
   if (!next) {
-    return <p className="text-xs font-medium text-slate-500">Top band reached.</p>;
+    return (
+      <p className="text-xs font-medium text-slate-500">
+        You've reached the top level — {friendlyLevel(current.level).label}.
+      </p>
+    );
   }
 
   const span = next.indexFloor - current.indexFloor;
@@ -76,8 +100,9 @@ export function LevelProgress({ index }: { index: number }) {
         />
       </div>
       <p className="text-xs font-medium text-slate-500">
-        {Math.round(progress * 100)}% of the way to {next.level} ({next.name})
+        {Math.round(progress * 100)}% of the way to {friendlyLevel(next.level).label}
       </p>
     </div>
   );
 }
+
