@@ -37,7 +37,7 @@ import { collection, getDocs, onSnapshot, orderBy, query, where } from 'firebase
 import { cn } from './lib/utils';
 import { auth, db } from './firebase';
 import { LevelBadge, LevelProgress } from './components/LevelBadge';
-import { indexToCefr } from './pedagogy/cefr';
+import { friendlyLevel, indexToCefr } from './pedagogy/cefr';
 import { formatDue, selectReviewQueue, upcomingReviews } from './pedagogy/srs';
 import { localDay } from './pedagogy/learner';
 import type {
@@ -332,7 +332,10 @@ export function History({ learner }: { learner: LearnerModel | null }) {
                       fontSize: 12,
                       fontWeight: 600,
                     }}
-                    formatter={(value: number) => [`${value} (${indexToCefr(value)})`, 'Level']}
+                    formatter={(value: number) => [
+                      `${value} — ${friendlyLevel(indexToCefr(value)).label}`,
+                      'Level',
+                    ]}
                   />
                   <Line
                     type="monotone"
@@ -484,13 +487,18 @@ export function History({ learner }: { learner: LearnerModel | null }) {
                     {entry && (
                       <span
                         className={cn(
-                          'text-[9px] font-bold px-1.5 py-0.5 rounded-full',
+                          'text-[9px] font-bold px-1.5 py-0.5 rounded-full tabular-nums',
                           entry.avg === null
                             ? 'bg-slate-200 text-slate-500'
                             : 'bg-indigo-100 text-indigo-700',
                         )}
+                        title={entry.avg === null ? undefined : friendlyLevel(indexToCefr(entry.avg)).label}
                       >
-                        {entry.avg === null ? '·' : indexToCefr(entry.avg)}
+                        {/* A plain number is simpler here than any word or CEFR
+                            code — this cell is ~9px; a friendly label's word
+                            length varies too much ("Very" vs "Building") to
+                            keep the calendar grid's columns visually even. */}
+                        {entry.avg === null ? '·' : entry.avg}
                       </span>
                     )}
                   </button>
@@ -608,7 +616,6 @@ function SessionCard({ session, index }: { session: SessionRow; index: number })
             <LevelBadge
               level={session.cefr ?? indexToCefr(session.proficiencyIndex ?? 0)}
               size="sm"
-              showName={false}
               index={session.proficiencyIndex ?? undefined}
             />
           )}

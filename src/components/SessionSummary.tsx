@@ -9,7 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { LevelBadge } from './LevelBadge';
+import { LevelBadge, LevelDescription } from './LevelBadge';
 import { indexToCefr } from '../pedagogy/cefr';
 import type {
   EvaluationResult,
@@ -82,25 +82,28 @@ export function SessionSummary({
           ) : (
             <>
               {/* ---- Immediate: level, feedback, and locally-computed stats ---- */}
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-indigo-50/40 border border-indigo-100 p-5">
-                <div className="space-y-2">
-                  <p className="text-[10px] font-bold text-indigo-400 uppercase tracking-widest">
-                    Level for this conversation
-                  </p>
-                  <LevelBadge level={level} index={quick.proficiencyIndex} size="lg" />
-                </div>
-                {Math.abs(delta) >= 1 && (
-                  <div
-                    className={cn(
-                      'flex items-center gap-1.5 px-3 py-2 rounded-full font-bold text-sm',
-                      delta > 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700',
-                    )}
-                  >
-                    {delta > 0 ? <TrendingUp size={16} /> : <TrendingDown size={16} />}
-                    {delta > 0 ? '+' : ''}
-                    {Math.round(delta)} vs your average
+              <div className="rounded-2xl bg-indigo-50/40 border border-indigo-100 p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-2">
+                    <p className="text-[10px] font-bold text-indigo-400 uppercase tracking-widest">
+                      Level for this conversation
+                    </p>
+                    <LevelBadge level={level} index={quick.proficiencyIndex} size="lg" />
                   </div>
-                )}
+                  {Math.abs(delta) >= 1 && (
+                    <div
+                      className={cn(
+                        'flex items-center gap-1.5 px-3 py-2 rounded-full font-bold text-sm',
+                        delta > 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700',
+                      )}
+                    >
+                      {delta > 0 ? <TrendingUp size={16} /> : <TrendingDown size={16} />}
+                      {delta > 0 ? '+' : ''}
+                      {Math.round(delta)} vs your average
+                    </div>
+                  )}
+                </div>
+                <LevelDescription level={level} />
               </div>
 
               {quick.encouragingFeedback && (
