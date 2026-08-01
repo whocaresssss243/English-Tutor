@@ -33,7 +33,13 @@ import {
   saveLearnerModel,
 } from './pedagogy/learner';
 import { computeMetrics, toTurns } from './pedagogy/metrics';
-import type { ErrorItem, EvaluationResult, LearnerModel, TranscriptMetrics } from './pedagogy/types';
+import type {
+  ErrorItem,
+  EvaluationResult,
+  LearnerModel,
+  QuickEvaluationResult,
+  TranscriptMetrics,
+} from './pedagogy/types';
 import type { TranscriptTurn } from './services/live';
 
 type Tab = 'chat' | 'history' | 'admin';
@@ -53,9 +59,13 @@ export default function App() {
 
   const [evaluating, setEvaluating] = useState(false);
   const [summary, setSummary] = useState<{
-    evaluation: EvaluationResult;
+    /** Arrives in a few seconds — this is what the learner actually waits for. */
+    quick: QuickEvaluationResult;
     metrics: TranscriptMetrics;
     previousIndex: number;
+    /** Arrives later, in the background. Null until then. */
+    deep: EvaluationResult | null;
+    deepFailed: boolean;
   } | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
   const [signInError, setSignInError] = useState<string | null>(null);
@@ -197,17 +207,33 @@ export default function App() {
 
       try {
         const idToken = await current.getIdToken();
+        const authHeaders = {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        };
 
-        // ONE call, not two — see evaluation.ts (EVALUATION_THINKING_BUDGET)
-        // for why. The learner waits for this; at ~5s (thinking capped, not
-        // unbounded) that is a short, one-time cost, and it buys 20
-        // conversations/day against the free-tier quota instead of 10.
-        const response = await fetch('/api/evaluate', {
+        // Both calls are fired NOW, together. The quick one runs permanently
+        // on its own model (QUICK_MODEL in evaluation.ts) with its own
+        // separate free-tier quota, so it never competes with the deep
+        // model's 20/day budget — the learner waits only on the quick one;
+        // the deep one keeps running while they read their card (and,
+        // usually, after they have closed it). If the deep model's own
+        // quota is exhausted, the server transparently falls back to the
+        // quick model for it too, so scoring keeps working past 20
+        // conversations/day instead of failing outright.
+        const quickPromise = fetch('/api/evaluate/quick', {
           method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${idToken}`,
-          },
+          headers: authHeaders,
+          body: JSON.stringify({
+            turns: transcript,
+            priorLevel: model.cefr,
+            priorProficiencyIndex: model.proficiencyIndex,
+          }),
+        });
+
+        const deepPromise = fetch('/api/evaluate', {
+          method: 'POST',
+          headers: authHeaders,
           body: JSON.stringify({
             turns: transcript,
             tutorNotes,
@@ -226,43 +252,106 @@ export default function App() {
           }),
         });
 
-        if (!response.ok) {
-          throw new Error(`Evaluation failed (${response.status})`);
-        }
+        // A rejected deepPromise with no attached handler yet would surface as
+        // an unhandled rejection before the .then() below is wired up.
+        deepPromise.catch(() => undefined);
 
-        const { evaluation, metrics } = (await response.json()) as {
-          evaluation: EvaluationResult;
+        // ---- Phase 1: the learner's wait ends here ----
+        const quickResponse = await quickPromise;
+        if (!quickResponse.ok) throw new Error(`Evaluation failed (${quickResponse.status})`);
+
+        const { evaluation: quick, metrics } = (await quickResponse.json()) as {
+          evaluation: QuickEvaluationResult;
           metrics: TranscriptMetrics;
         };
 
-        const updated = applyEvaluation({
-          model,
-          evaluation,
-          metrics,
-          durationSeconds,
-          day,
-          now,
-        });
+        setSummary({ quick, metrics, previousIndex, deep: null, deepFailed: false });
+        setEvaluating(false);
 
-        await saveLearnerModel(current.uid, updated);
-        setLearnerState(updated);
-
+        // Write the headline result immediately so the Progress tab is never
+        // left showing "Scoring…" even if the deep pass is slow or fails.
         if (sessionId) {
           void updateDoc(doc(db, 'sessions', sessionId), {
-            proficiencyIndex: evaluation.proficiencyIndex,
-            cefr: evaluation.cefr ?? null,
-            skills: evaluation.skills,
+            proficiencyIndex: quick.proficiencyIndex,
+            cefr: quick.cefr ?? null,
+            feedback: quick.encouragingFeedback,
             metrics,
-            errors: evaluation.errors,
-            strengths: evaluation.strengths,
-            feedback: evaluation.encouragingFeedback,
-            nextFocus: evaluation.nextFocus,
-            topic: evaluation.topic,
             durationSeconds,
-          }).catch((err) => console.error('Could not save session results', err));
+          }).catch((err) => console.error('Could not save quick results', err));
         }
 
-        setSummary({ evaluation, metrics, previousIndex });
+        // ---- Phase 2: background, nothing is waiting on this ----
+        void (async () => {
+          try {
+            const deepResponse = await deepPromise;
+            if (!deepResponse.ok) throw new Error(`Deep analysis failed (${deepResponse.status})`);
+            const { evaluation: deep } = (await deepResponse.json()) as {
+              evaluation: EvaluationResult;
+            };
+
+            // The learner model is updated from the DEEP result, because that
+            // is the one carrying the error ledger and review outcomes that
+            // drive future conversations.
+            const updated = applyEvaluation({
+              model,
+              evaluation: deep,
+              metrics,
+              durationSeconds,
+              day,
+              now,
+            });
+            await saveLearnerModel(current.uid, updated);
+            setLearnerState(updated);
+
+            if (sessionId) {
+              await updateDoc(doc(db, 'sessions', sessionId), {
+                skills: deep.skills,
+                errors: deep.errors,
+                strengths: deep.strengths,
+                nextFocus: deep.nextFocus,
+                topic: deep.topic,
+              }).catch((err) => console.error('Could not save deep results', err));
+            }
+
+            // Fill the card in underneath them if they are still reading it.
+            setSummary((s) => (s ? { ...s, deep } : s));
+          } catch (deepErr) {
+            console.error('Deep analysis failed', deepErr);
+            setSummary((s) => (s ? { ...s, deepFailed: true } : s));
+
+            // Fall back to the quick result so the level, streak and session
+            // count still advance — losing the error ledger for one session is
+            // survivable; losing the session entirely is not.
+            try {
+              const fallback = applyEvaluation({
+                model,
+                evaluation: {
+                  proficiencyIndex: quick.proficiencyIndex,
+                  cefr: quick.cefr,
+                  skills: model.skills,
+                  errors: [],
+                  strengths: quick.headlineStrength ? [quick.headlineStrength] : [],
+                  reviewItemsCorrect: [],
+                  reviewItemsMissed: [],
+                  vocabIntroduced: [],
+                  topic: '',
+                  encouragingFeedback: quick.encouragingFeedback,
+                  nextFocus: '',
+                },
+                metrics,
+                durationSeconds,
+                day,
+                now,
+              });
+              await saveLearnerModel(current.uid, fallback);
+              setLearnerState(fallback);
+            } catch {
+              // Nothing more we can do here without a network round trip.
+            }
+          }
+        })();
+
+        return;
       } catch (err) {
         console.error('Evaluation failed', err);
         const message = err instanceof Error ? err.message : String(err);
@@ -471,7 +560,9 @@ export default function App() {
 
       {summary && (
         <SessionSummary
-          evaluation={summary.evaluation}
+          quick={summary.quick}
+          deep={summary.deep}
+          deepFailed={summary.deepFailed}
           metrics={summary.metrics}
           previousIndex={summary.previousIndex}
           onClose={() => setSummary(null)}

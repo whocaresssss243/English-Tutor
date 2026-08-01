@@ -5,11 +5,17 @@ import path from "path";
 import { GoogleGenAI, Modality } from "@google/genai";
 
 import { initAuth, rateLimit, requireAuth, type AuthedRequest } from "./server/auth";
+import { isQuotaError, isSpendCapError } from "./server/quota";
 import {
   EVALUATION_SCHEMA,
   EVALUATION_THINKING_BUDGET,
+  QUICK_EVALUATION_SCHEMA,
+  QUICK_MODEL,
+  QUICK_THINKING_BUDGET,
   buildEvaluationPrompt,
+  buildQuickEvaluationPrompt,
   normalizeEvaluation,
+  normalizeQuickEvaluation,
 } from "./src/pedagogy/evaluation";
 import { computeMetrics, isGradeable, toTurns } from "./src/pedagogy/metrics";
 import { TUTOR_TOOLS } from "./src/pedagogy/tools";
@@ -152,29 +158,99 @@ async function startServer() {
   );
 
   /**
-   * Score a finished session. ONE call, not two.
+   * Score a finished session, in two parts.
    *
-   * This used to be split into a fast learner-facing pass and a slow
-   * background pass, fired in parallel, so the scorecard could appear in ~2s
-   * instead of ~5s. Reverted: the free tier caps this evaluation model at 20
-   * requests/day, so two calls per conversation meant 10 conversations/day —
-   * the owner correctly wanted 20, i.e. one call per conversation, and was
-   * explicit that a several-second wait for the full scorecard is an
-   * acceptable trade for that.
+   * /api/evaluate/quick runs on QUICK_MODEL (gemini-3.1-flash-lite)
+   * PERMANENTLY, not just as a fallback — it has its own separate free-tier
+   * quota, so it never touches the deep model's 20/day budget at all. This
+   * is what lets the app offer both an instant scorecard AND a healthy daily
+   * conversation count, rather than trading one for the other.
    *
-   * A cleaner fix — route the fast pass to gemini-3.1-flash-lite, which has
-   * its own separate free-tier quota (500 requests/day, confirmed via the
-   * project's live quota config, not the 20/day this model shares) — was
-   * investigated and is quota-viable, but this project's spend cap was
-   * exhausted mid-session and blocked verifying flash-lite's output quality
-   * and consistency against this model on a real transcript. Shipping an
-   * unverified model for a user-facing judgment call, on a day already full
-   * of regressions from under-verified changes, was the wrong call. If
-   * revisited: benchmark flash-lite's CEFR placement against this model on
-   * the same transcript BEFORE routing any real traffic to it — a quick
-   * result that disagrees with the deep one moments later is worse than no
-   * quick result at all.
+   * /api/evaluate runs the full rubric on EVALUATION_MODEL
+   * (gemini-3-flash-preview) primarily. If THAT hits a per-model quota error
+   * (not a project-wide spend-cap error — see server/quota.ts), it
+   * transparently retries the same request on QUICK_MODEL instead, so
+   * conversations keep getting scored past the 20/day mark rather than
+   * failing outright. The client never needs to know which model actually
+   * answered; it just gets an EvaluationResult back either way.
+   *
+   * KNOWN GAP: QUICK_MODEL's output quality and consistency with
+   * EVALUATION_MODEL have not been verified against a real transcript — the
+   * project's spend cap blocked that comparison. See QUICK_MODEL's own doc
+   * comment in evaluation.ts for the full account. This was the owner's
+   * explicit, informed call, not a default I'd reach for.
    */
+  app.post(
+    "/api/evaluate/quick",
+    requireAuth(),
+    rateLimit("evaluate"),
+    async (req: AuthedRequest, res) => {
+      if (!API_KEY) {
+        res.status(503).json({ error: "not_configured" });
+        return;
+      }
+
+      const { turns, priorLevel, priorProficiencyIndex } = req.body ?? {};
+      if (!Array.isArray(turns)) {
+        res.status(400).json({ error: "missing_turns" });
+        return;
+      }
+
+      const normalizedTurns = toTurns(
+        turns
+          .filter((t: unknown): t is { role: string; content: string } =>
+            Boolean(t && typeof (t as { content?: unknown }).content === "string"),
+          )
+          .slice(0, 2000),
+      );
+      const metrics = computeMetrics(normalizedTurns);
+      const priorIndex = Number(priorProficiencyIndex) || 35;
+
+      if (!isGradeable(metrics)) {
+        res.json({
+          evaluation: normalizeQuickEvaluation(
+            { gradeable: false, not_gradeable_reason: "Not enough speech to assess." },
+            priorIndex,
+          ),
+          metrics,
+        });
+        return;
+      }
+
+      const transcript = normalizedTurns
+        .map((t) => `${t.role === "user" ? "LEARNER" : "TUTOR"}: ${t.content}`)
+        .join("\n")
+        .slice(0, MAX_TRANSCRIPT_CHARS);
+
+      try {
+        const response = await ai.models.generateContent({
+          model: QUICK_MODEL,
+          config: {
+            temperature: 0,
+            responseMimeType: "application/json",
+            responseSchema: QUICK_EVALUATION_SCHEMA,
+            thinkingConfig: { thinkingBudget: QUICK_THINKING_BUDGET },
+          },
+          contents: buildQuickEvaluationPrompt({
+            transcript,
+            metrics,
+            priorLevel: typeof priorLevel === "string" ? priorLevel : "A2",
+            priorProficiencyIndex: priorIndex,
+          }),
+        });
+
+        res.json({
+          evaluation: normalizeQuickEvaluation(parseJsonLoosely(response.text ?? ""), priorIndex),
+          metrics,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error("[evaluate/quick] failed:", message);
+        res.status(502).json({ error: "evaluation_failed", message });
+      }
+    },
+  );
+
   app.post(
     "/api/evaluate",
     requireAuth(),
@@ -246,45 +322,71 @@ async function startServer() {
         .join("\n")
         .slice(0, MAX_TRANSCRIPT_CHARS);
 
-      try {
-        const response = await ai.models.generateContent({
-          model: EVALUATION_MODEL,
+      // Same prompt regardless of which model ends up answering it — built
+      // once so the primary attempt and the fallback attempt can never drift
+      // out of sync with each other.
+      const promptContents = buildEvaluationPrompt({
+        transcript,
+        metrics,
+        tutorNotes: typeof tutorNotes === "string" ? tutorNotes : "(no notes)",
+        priorLevel: typeof priorLevel === "string" ? priorLevel : "A2",
+        priorProficiencyIndex: priorIndex,
+        priorPronunciation: fallbackSkills.pronunciation,
+        sessionCount: Number(sessionCount) || 0,
+        reviewQueue: Array.isArray(reviewQueue) ? reviewQueue.slice(0, 10) : [],
+        trackedWeaknesses: Array.isArray(trackedWeaknesses)
+          ? trackedWeaknesses.slice(0, 40).map(String)
+          : [],
+      });
+
+      const runDeepEvaluation = (model: string, thinkingBudget: number) =>
+        ai.models.generateContent({
+          model,
           config: {
             // Deterministic: the same transcript must produce the same score,
             // or the progress calendar is plotting sampling noise.
             temperature: 0,
             responseMimeType: "application/json",
             responseSchema: EVALUATION_SCHEMA,
-            // Without this cap, measured latency on a real 12-minute
-            // transcript was 217.5s. With it, 5.0s. See the constant's
-            // definition for the full measurements.
-            thinkingConfig: { thinkingBudget: EVALUATION_THINKING_BUDGET },
+            thinkingConfig: { thinkingBudget },
           },
-          contents: buildEvaluationPrompt({
-            transcript,
-            metrics,
-            tutorNotes: typeof tutorNotes === "string" ? tutorNotes : "(no notes)",
-            priorLevel: typeof priorLevel === "string" ? priorLevel : "A2",
-            priorProficiencyIndex: priorIndex,
-            priorPronunciation: fallbackSkills.pronunciation,
-            sessionCount: Number(sessionCount) || 0,
-            reviewQueue: Array.isArray(reviewQueue) ? reviewQueue.slice(0, 10) : [],
-            trackedWeaknesses: Array.isArray(trackedWeaknesses)
-              ? trackedWeaknesses.slice(0, 40).map(String)
-              : [],
-          }),
+          contents: promptContents,
         });
 
-        const raw = parseJsonLoosely(response.text ?? "");
-        res.json({
-          evaluation: normalizeEvaluation(raw, metrics, fallbackSkills, priorIndex),
-          metrics,
-        });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error("[evaluate] failed:", message);
-        res.status(502).json({ error: "evaluation_failed", message });
+      let response;
+      try {
+        // Without the thinking-budget cap, measured latency on a real
+        // 12-minute transcript was 217.5s. With it, 5.0s. See
+        // EVALUATION_THINKING_BUDGET's definition for the full measurements.
+        response = await runDeepEvaluation(EVALUATION_MODEL, EVALUATION_THINKING_BUDGET);
+      } catch (primaryErr) {
+        if (!isQuotaError(primaryErr) || isSpendCapError(primaryErr)) {
+          // Not a per-model quota error (or it's the project-wide spend cap,
+          // which a different model can't route around) — no point retrying.
+          const message = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+          console.error("[evaluate] failed:", message);
+          res.status(502).json({ error: "evaluation_failed", message });
+          return;
+        }
+
+        console.warn(
+          `[evaluate] ${EVALUATION_MODEL} quota exhausted, falling back to ${QUICK_MODEL} for this request`,
+        );
+        try {
+          response = await runDeepEvaluation(QUICK_MODEL, QUICK_THINKING_BUDGET);
+        } catch (fallbackErr) {
+          const message = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+          console.error("[evaluate] fallback model also failed:", message);
+          res.status(502).json({ error: "evaluation_failed", message });
+          return;
+        }
       }
+
+      const raw = parseJsonLoosely(response.text ?? "");
+      res.json({
+        evaluation: normalizeEvaluation(raw, metrics, fallbackSkills, priorIndex),
+        metrics,
+      });
     },
   );
 

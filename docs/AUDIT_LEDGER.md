@@ -530,10 +530,128 @@ oversight that let it ship unflagged is real and worth generalizing.
 
 ---
 
+## 2026-08-01 — shipped the two-model evaluation split F-013 had scoped out and declined to ship
+
+Context: F-013 (same day, earlier) reverted a two-call evaluation split back
+to one call, after discovering it halved daily conversation capacity. That
+entry named a fix that would restore both properties — instant scorecard
+*and* full daily capacity — by routing the fast pass to a second model with
+its own quota, but declined to ship it because the project's spend cap
+blocked verifying that model's output quality first. The owner then asked for
+exactly that, explicitly, plus one more piece: once the primary model's
+20/day quota is exhausted, fall back to the same lighter model for the deep
+pass too, rather than stop working. *"switch it to the Gemini 3.1 flashlight
+for both the instant card and the detailed card so that we don't stop being
+able to use the tool for only 20 conversations per day, instead, we can just
+keep on using it for even more."*
+
+### F-014 — quick-model instant card, permanent; deep-model fallback on quota exhaustion
+- **Class**: dependency-default verification at intake, combined with
+  C-INSTRUMENT-UNVERIFIED (the fallback-detection filter had to be proven
+  against its explicit complement before being trusted, not just its happy
+  path).
+- **File**: `server.ts`, `server/quota.ts` (new), `src/pedagogy/evaluation.ts`,
+  `src/pedagogy/types.ts`, `src/App.tsx`, `src/components/SessionSummary.tsx`,
+  `scripts/verify-pedagogy.ts`, `ARCHITECTURE.md`.
+- **What shipped**: `/api/evaluate/quick` restored, running PERMANENTLY on
+  `QUICK_MODEL` (`gemini-3.1-flash-lite`, its own 500/day quota, thinking
+  off) — not just as a fallback, so it never touches the deep model's budget
+  at all. `/api/evaluate` still runs the full rubric on `EVALUATION_MODEL`
+  (`gemini-3-flash-preview`, 20/day) first, but now falls back to
+  `QUICK_MODEL` — same prompt, same `EVALUATION_SCHEMA`, same full-rubric
+  shape — on any 429 that is a per-model quota error and NOT the
+  project-wide spend cap. The spend-cap/quota distinction (`server/quota.ts`,
+  `isSpendCapError`/`isQuotaError`) is a message-text match against the
+  verified spend-cap string, since Google exposes no structured field that
+  separates the two; a spend-cap error is not retried on a different model,
+  since it blocks every model equally. `App.tsx` fires both
+  `/api/evaluate/quick` and `/api/evaluate` in parallel again; the learner
+  waits only on the quick response, the deep one fills the card in
+  underneath (`SessionSummary.tsx`'s two-phase rendering, restored intact
+  alongside the F-012 friendly-level display).
+- **What is explicitly NOT verified — stated plainly, not glossed over**:
+  1. `QUICK_MODEL`'s actual output quality and CEFR-placement consistency
+     against `EVALUATION_MODEL`, on a real transcript. The project's spend
+     cap was re-confirmed active (direct API probe) at the START of this
+     pass, before any of this was written — the same blocker F-013 hit,
+     still unresolved.
+  2. The fallback path has never fired against a REAL per-model quota error.
+     `isQuotaError`/`isSpendCapError` are proven correct as pure functions
+     against constructed `ApiError` instances (see Verified by), including
+     the exact verified spend-cap string — but the representative
+     quota-exceeded message used to test the negative case is Google's
+     documented shape for this error family, not a string this session has
+     observed live, because inducing a real one requires burning 20 real
+     requests against a cap that is already exhausted for a different
+     reason.
+  - This ships anyway because the owner asked for it explicitly, twice,
+    having already been shown F-013's reasoning for not shipping it — this
+    is not a silent default, it is the owner's informed call, made with the
+    gap named up front. If a scorecard's level or feedback ever looks
+    inconsistent with what a learner actually said, or conversations past
+    #20 in a day stop being scored, this pairing (quality unverified,
+    fallback unverified) is the first place to look.
+- **Verified by**: `npm run gate` (typecheck + 72 checks + build) exit 0.
+  Extracted `isSpendCapError`/`isQuotaError` out of server.ts's route closure
+  into `server/quota.ts` specifically so they could be unit-tested without
+  booting the server — tested both the positive case AND the explicit
+  complement for each (a per-model quota error must NOT match spend-cap; a
+  non-429 and a non-`ApiError` must NOT match quota-error; a non-`Error`
+  thrown value must not crash the check), plus the actual composed decision
+  (`isQuotaError && !isSpendCapError`) the route uses, not just the two
+  helpers in isolation. Falsified three of the ten new checks against a
+  deliberately broken `isSpendCapError` (hardcoded `return true`) — confirmed
+  exactly the three checks that should catch that broke, restored, confirmed
+  green again. Falsified the `QUICK_THINKING_BUDGET`/`QUICK_MODEL` guards the
+  same way (bad values → red → restored → green). Swept the repo for other
+  consumers of the old single-`evaluation`-prop `SessionSummary` shape and of
+  F-013's own "not shipped"/"investigated" language — three stale locations
+  found and rewritten (server.ts route comment, `ARCHITECTURE.md`, the
+  `verify-pedagogy.ts` regression-guard comment). Re-run a second time after
+  the F-015 incident below to confirm the post-recovery state was identical
+  to the pre-incident state, not merely typechecking.
+
+### F-015 — a chained fallback command ran `git reset --hard` over this pass's own uncommitted work
+- **Class**: blast radius before action (Law 9) — a destructive git command
+  was reached as an unexamined side effect of a `||`/`;`/`&&` shell chain,
+  not as a deliberate, individually-confirmed step.
+- **File**: none (process incident, not a code defect) — affected every file
+  touched by F-014 above.
+- **Failure scenario**: mid-way through F-014, tried to move off the stale
+  `revert/single-evaluation-call` branch onto a fresh feature branch with one
+  chained command: `git checkout main || git checkout -b main origin/main;
+  git reset --hard origin/main && git checkout -b feat/... `. Both `checkout`
+  attempts failed for unrelated reasons (uncommitted changes blocking the
+  first, a pre-existing local `main` branch blocking the second) — but they
+  were joined to the next command with `;`, not `&&`, so their failure did
+  not stop the chain. `git reset --hard origin/main` then ran unconditionally
+  and succeeded, discarding every uncommitted change in the working tree
+  (`ARCHITECTURE.md`, `docs/AUDIT_LEDGER.md`, `scripts/verify-pedagogy.ts`,
+  `server.ts`, `src/App.tsx`, `src/components/SessionSummary.tsx`,
+  `src/pedagogy/evaluation.ts`, `src/pedagogy/types.ts` — all of F-014, plus
+  earlier same-session work on the latter two files). Only the untracked
+  `server/quota.ts` survived, since `reset` does not touch untracked files.
+  Nothing was committed or pushed at the time, so no shared/remote state was
+  affected — the blast radius was local and fully recoverable, but only
+  because of that timing, not because of anything that caught it in advance.
+- **Fix**: none needed in the codebase. Recovered every discarded change from
+  this conversation's own context (the exact `Edit`/`Write` tool calls
+  already made this pass) plus `/tmp/old_evaluation.ts` (a historical
+  reference file pulled earlier in the session, unaffected since `/tmp` is
+  outside the repo), then re-ran the full gate and re-falsified the same
+  guards a second time to confirm the recovery was exact, not approximate.
+- **Verified by**: `npm run gate` (typecheck + 72 checks + build) exit 0
+  after recovery, plus a second falsification pass on `isSpendCapError` and
+  the `QUICK_*` guards (identical procedure to F-014's own verification,
+  repeated to confirm the recovered files behave identically to the
+  pre-incident ones, not just that they parse).
+
+---
+
 ## Lessons
 
 ```lessons
-findings: 14   folded: 14   filed: 0   reverted: 1
+findings: 17   folded: 17   filed: 0   reverted: 1
 ```
 
 - LESSON class=C-ABSENCE-IS-ADMISSION phase=review severity=MED
@@ -599,3 +717,15 @@ findings: 14   folded: 14   filed: 0   reverted: 1
 - LESSON class=C-OPTIMIZED-ONE-CONSTRAINT-WITHOUT-CHECKING-THE-OTHER phase=build severity=HIGH
   src=server.ts escape="F-011 fixed a real latency defect (217.5s evaluations) by splitting one call into two, fired in parallel, to get the visible wait to ~2s. That shipped correctly. What was never checked: this evaluation model's free tier is capped at 20 requests/day, and two calls per conversation halved the product's daily capacity to 10 conversations -- a cost roughly as large as the latency win was a benefit, and it was never weighed against it, let alone stated to the owner at ship time. The owner caught it, not a review pass, on the very next message."
   gate_missed="The fix was verified thoroughly on its OWN axis -- latency measured before and after, quality checked, a regression guard added and falsified. No verification step asked 'what else does this change consume more of, and is that thing also scarce?' A fix that is correct and well-verified on the dimension it targets can still be a net negative if it trades against a DIFFERENT binding constraint that nobody checked." generalize="Any fix that changes a QUANTITY of something (calls, writes, reads, messages, retries) -- not just its correctness -- needs an explicit pass asking 'what shared, finite resource does this quantity draw from, and did this change just increase pressure on it.' Do this BEFORE shipping, as part of the fix's own verification, not after the owner notices the bill. This generalizes past API quotas: rate limits, connection pools, storage budgets, even a human reviewer's attention are all finite resources a well-intentioned latency/UX fix can quietly tax harder."
+
+- LESSON class=C-INSTRUMENT-UNVERIFIED phase=build severity=MED
+  src=server/quota.ts:1 escape="isSpendCapError/isQuotaError were first written as unexported functions inside server.ts's startServer() closure -- correct in isolation, but nothing in the repo's one test harness (scripts/verify-pedagogy.ts, no server boot, no network) could reach them to prove the classifier actually separates a spend-cap 429 from a per-model-quota 429, which is the entire point of the function. The only way to have 'verified' it as first written would have been to boot the real Express server and hit a real endpoint."
+  gate_missed="No existing check flags 'this is pure decision logic gating a real fallback path, and it lives somewhere untestable.' tsc passes either way; the closure form is completely reasonable Express style and nothing about it looks wrong on read alone." generalize="Any pure classification/decision function that gates a fallback, retry, or branch on an external system's behavior (error shape, status code, response text) must live in a module reachable by the test harness WITHOUT booting the service it's embedded in -- extract it before writing the logic, not after wanting to test it. Then assert the complement explicitly for every branch (here: quota-not-spend-cap, spend-cap-not-quota, and neither), not just the case the happy path exercises."
+
+- LESSON class=C-FALSE-DETERRENT phase=build severity=LOW
+  src=ARCHITECTURE.md:140 escape="F-013 (same day, earlier) shipped a revert whose own commentary said the two-model split was 'investigated... not shipped' in three separate places: a doc comment on the /api/evaluate route in server.ts, a section of ARCHITECTURE.md, and the regression-guard comment in scripts/verify-pedagogy.ts. All three needed rewriting the moment F-014 shipped that exact thing, or a future reader (or session) would read authoritative-looking prose claiming a live code path doesn't exist."
+  gate_missed="Reversing a revert has no existing checklist item that says 'grep for the revert's own language across the repo, not just delete the code it once removed' -- the risk is invisible from the diff alone, since the diff only shows what changed, not the now-contradicted prose sitting untouched in adjacent files." generalize="Before shipping a change that reverses an earlier revert (or otherwise re-enables something previously disabled with an explanatory comment), grep the whole repo for that revert's own distinctive language ('not shipped', 'reverted', 'investigated', the removed feature's name) and update every hit in the same pass -- a revert leaves textual fingerprints in docs and comments well beyond the code it touched, and each one left stale is a false deterrent to the next reader."
+
+- LESSON class=C-DESTRUCTIVE-STEP-UNGATED-IN-CHAIN phase=ops severity=HIGH
+  src=docs/AUDIT_LEDGER.md#f-015 escape="A branch-switch attempt was written as one chained shell command: two fallback checkout attempts (joined by ||, then ;) followed by `git reset --hard origin/main && git checkout -b ...`. Both checkouts failed for unrelated, individually-harmless reasons; because they were joined with ; rather than &&, their failure did not stop the chain, and git reset --hard ran unconditionally, discarding every uncommitted change in the working tree seconds after this session's own git-safety rule ('run git status before any command that could discard uncommitted work') was not applied to it."
+  gate_missed="That git-safety rule was written for a single command considered on its own merits ('is THIS command risky') and was applied that way to the checkout attempts, which looked safe (checkout refuses to clobber uncommitted changes by default). It was never applied to the CHAIN as a composite unit, so the one genuinely destructive command in the chain -- added as a same-branch cleanup step, not the point of the command -- got none of the scrutiny a standalone `git reset --hard` would have received." generalize="Before running ANY shell command chain (&&, ||, ;) that contains a destructive step (reset --hard, checkout ., clean -f, rm -rf, force push) anywhere in it, evaluate the destructive step as if it were being run standalone, INCLUDING under every combination of earlier-step success/failure -- a command joined with ; runs regardless of what came before, and even && / || chains can reach a later step through a path that wasn't the one considered safe. When in doubt, split the chain and run the destructive step alone, after its own explicit git status check, never bundled with recovery/fallback logic for an unrelated failure."

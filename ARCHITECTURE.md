@@ -114,40 +114,60 @@ someone who has never heard of CEFR can read their own progress. Admin-facing
 surfaces (`AdminPanel.tsx`) intentionally keep raw CEFR, since an operator
 comparing learners benefits from the standard, exam-recognised scale.
 
-### 5. One evaluation call per conversation, and the thinking budget is explicit
+### 5. Two evaluation calls per conversation, on two models with separate quotas
 
-`/api/evaluate` runs the full rubric (errors, review outcomes, vocab, skills,
-feedback) in a single call, thinking capped at `EVALUATION_THINKING_BUDGET`
-(1024) — ~5s against a real transcript. The learner waits for this one call;
-`App.tsx` shows a loading state for the few seconds it takes.
+`/api/evaluate/quick` and `/api/evaluate` are fired together the moment a
+conversation ends (`App.tsx`'s `handleSessionEnd`). The learner waits only on
+the quick one — a level, a sentence of feedback, one specific strength — while
+the deep one (full rubric: errors, review outcomes, vocab, skills, per-skill
+scores, next focus) keeps running in the background and fills the card in
+underneath them, even after they've closed it.
 
-**Never remove the `thinkingConfig`.** This model defaults to *unbounded*
-reasoning: measured on a real 12-minute transcript, evaluation took **217.5
-seconds** that way versus 5.0s capped and 3.7s off, with no measurable quality
-difference — same errors found, same CEFR band. That made the app unusable in
-production (`docs/AUDIT_LEDGER.md` F-011). One assertion in
-`scripts/verify-pedagogy.ts` ("Evaluation latency guards") pins this; it goes
-red if the budget is ever unset or raised past a sane ceiling.
+This is only safe because the two calls draw from **separate quota pools**:
 
-**This was briefly two calls** — a free instant pass plus this one
-backgrounded, so the scorecard appeared in ~2s instead of ~5s. Reverted: the
-free tier caps this model at **20 requests/day** (confirmed against the
-project's live quota config, not assumed from docs), so two calls per
-conversation capped the product at 10 conversations/day. The owner explicitly
-preferred 20 conversations/day over the faster card, i.e. one call per
-conversation (`docs/AUDIT_LEDGER.md` F-013).
+- `/api/evaluate/quick` always runs on `QUICK_MODEL`
+  (`gemini-3.1-flash-lite`), thinking off entirely (`QUICK_THINKING_BUDGET` =
+  0). This model has its own free-tier quota (500 requests/day, confirmed
+  against the project's live quota config), so it never competes with the
+  deep model's budget.
+- `/api/evaluate` runs on `EVALUATION_MODEL` (`gemini-3-flash-preview`),
+  thinking capped at `EVALUATION_THINKING_BUDGET` (1024) — ~5s against a real
+  transcript. This model's free tier is **20 requests/day** (also confirmed
+  against live quota config, not assumed from docs).
 
-A genuinely better option exists and is *not yet shipped*: route the fast pass
-to `gemini-3.1-flash-lite`, which has its own separate free-tier quota
-(500 requests/day, confirmed the same way — a real, distinct quota bucket, not
-shared with the model above). This would restore the instant scorecard while
-still allowing 20 conversations/day, since the two calls would draw from
-different budgets. It was not shipped because the project's spend cap was
-exhausted mid-session, which blocked verifying flash-lite's CEFR-placement
-quality and consistency against the model above on a real transcript before
-routing real traffic to it. **If revisiting this: benchmark flash-lite against
-this model on the same transcript first** — a quick score that disagrees with
-the deep one moments later is worse than no quick score at all.
+**Never remove either `thinkingConfig`.** `EVALUATION_MODEL` defaults to
+*unbounded* reasoning: measured on a real 12-minute transcript, evaluation
+took **217.5 seconds** that way versus 5.0s capped and 3.7s off, with no
+measurable quality difference — same errors found, same CEFR band. That made
+the app unusable in production (`docs/AUDIT_LEDGER.md` F-011). Assertions in
+`scripts/verify-pedagogy.ts` ("Evaluation latency guards") pin both budgets;
+they go red if either is ever unset, raised past a sane ceiling (deep), or
+raised above zero (quick).
+
+**Once `EVALUATION_MODEL` hits its 20/day quota, `/api/evaluate` transparently
+falls back to `QUICK_MODEL`** for that request — same prompt, same
+`EVALUATION_SCHEMA`, same full-rubric shape, just answered by the lighter
+model — so conversations keep getting scored past 20/day instead of failing
+outright. `server.ts` distinguishes this from the project-wide spend cap by
+matching the verified, byte-identical spend-cap message text
+(`isSpendCapError`); a spend-cap error is not retried on a different model,
+because it blocks every model equally and a retry would just fail again for
+nothing. Google does not publish a structured field separating "per-model
+quota" from "spend cap" — both surface as the same 429 `RESOURCE_EXHAUSTED` —
+so this message-text match is the best signal available; if Google changes the
+wording, every 429 falls through to the fallback attempt, which is the safe
+failure direction.
+
+**KNOWN GAP:** `QUICK_MODEL`'s output quality and CEFR-placement consistency
+against `EVALUATION_MODEL` have not been verified on a real transcript, and
+the fallback path has never been exercised against a real per-model quota
+error — the project's spend cap was already exhausted when this shipped,
+which blocked both. This was the owner's explicit, informed call (`we can
+just keep on using it for even more` conversations past 20/day, even
+unverified, was preferred over stopping outright). If revisited once the
+spend cap clears: benchmark `QUICK_MODEL` against `EVALUATION_MODEL` on the
+same transcript, and confirm the fallback actually triggers on a real 429
+from an exhausted `EVALUATION_MODEL` quota. See `docs/AUDIT_LEDGER.md` F-014.
 
 Note that latency itself is not gated — it needs a live API call. Measure it by
 hand against a *production-sized* transcript after any change to this prompt
