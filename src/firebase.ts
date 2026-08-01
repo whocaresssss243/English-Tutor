@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, signInWithRedirect, GoogleAuthProvider, signOut } from 'firebase/auth';
+import { getAuth, signInWithPopup, GoogleAuthProvider, signOut } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -8,20 +8,62 @@ export const auth = getAuth(app);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
 /**
- * signInWithRedirect, not signInWithPopup.
+ * signInWithPopup — and it must stay that way while this app is hosted
+ * anywhere other than Firebase Hosting.
  *
- * The popup version fails silently and often: reproduced auth/popup-blocked
- * directly in testing, and it's a well-known fragile pattern beyond that —
- * Safari's Intelligent Tracking Prevention and ordinary popup-blocker
- * settings both interfere with it. Redirect navigates the whole page to
- * Google and back, so there is no popup window to block. Any error from the
- * redirect is caught by getRedirectResult() in App.tsx on load, not here —
- * this function itself has nothing to await, since the page navigates away.
+ * signInWithRedirect was tried here and produced an infinite sign-in loop:
+ * pick a Google account, land back on the signed-out page, repeat. The cause
+ * is structural, not a bug in our code. Firebase's redirect flow completes via
+ * a cross-origin iframe pointing at `authDomain`
+ * (gen-lang-client-...firebaseapp.com), but this app is served from
+ * english-tutor-...run.app. Chrome blocks that third-party storage access, so
+ * getRedirectResult() resolves to null with no error at all, the SDK never
+ * finalises the session, and the user appears signed out again.
+ *
+ * Google's own guidance for apps not on Firebase Hosting lists
+ * signInWithPopup as the primary fix:
+ * https://firebase.google.com/docs/auth/web/redirect-best-practices
+ *
+ * Do NOT "fix" a popup-blocked report by switching back to redirect — that
+ * trades a visible, actionable error for a silent loop. The real alternatives,
+ * if popups ever become unacceptable, are to serve the auth handler
+ * same-origin: proxy /__/auth/* from this Express server to the Firebase
+ * authDomain, or self-host the sign-in helper. Both keep redirect first-party;
+ * neither is needed while popup works.
+ *
+ * Throws on failure so the caller can show something useful — the original
+ * version swallowed every error into console.error, which is why a failed
+ * sign-in looked like a dead button.
  */
 export const loginWithGoogle = async () => {
   const provider = new GoogleAuthProvider();
-  await signInWithRedirect(auth, provider);
+  await signInWithPopup(auth, provider);
 };
+
+/** Learner-facing copy for the ways sign-in realistically fails. */
+export function describeSignInError(err: unknown): string | null {
+  const code = (err as { code?: string })?.code ?? '';
+  switch (code) {
+    // The learner closed the window or dismissed the account chooser. Not an
+    // error worth showing them — they know they cancelled.
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+    case 'auth/user-cancelled':
+      return null;
+    case 'auth/popup-blocked':
+      return 'Your browser blocked the sign-in window. Allow pop-ups for this site (look for the blocked-popup icon in the address bar), then try again.';
+    case 'auth/unauthorized-domain':
+      return 'Sign-in is not enabled for this web address yet. The site owner needs to add it to the project’s authorized domains.';
+    case 'auth/network-request-failed':
+      return 'Sign-in could not reach Google. Check your internet connection and try again.';
+    case 'auth/too-many-requests':
+      return 'Too many sign-in attempts. Please wait a moment and try again.';
+    default:
+      return code
+        ? `Sign-in failed (${code}). Please try again.`
+        : 'Sign-in failed. Please try again.';
+  }
+}
 
 export const logout = async () => {
   try {

@@ -439,10 +439,51 @@ appeared — "unrealistic for anybody to wait."
 
 ---
 
+## 2026-08-01 — sign-in loop: my own popup→redirect "fix" was the regression
+
+### F-012 — signInWithRedirect cannot work on this hosting setup; switching to it caused an infinite sign-in loop — FIXED, VERIFIED
+- **Class**: dependency-default verification at intake, plus a verification-
+  environment fault (see the LESSON — the environment issue is the real root).
+- **File**: `src/firebase.ts`, `src/App.tsx`.
+- **Failure scenario**: owner reported clicking sign-in, choosing a Google
+  account, and landing straight back on the signed-out page, repeating
+  forever. Cause is structural: Firebase completes `signInWithRedirect` via a
+  **cross-origin iframe** to `authDomain`
+  (`gen-lang-client-...firebaseapp.com`), but the app is served from
+  `english-tutor-...run.app`. Chrome blocks that third-party storage access,
+  so `getRedirectResult()` resolves to **null with no error at all** and the
+  session is never finalised. Google documents this exact failure and lists
+  `signInWithPopup` as the primary fix for apps not on Firebase Hosting
+  (https://firebase.google.com/docs/auth/web/redirect-best-practices).
+- **How it got shipped**: F-005 (earlier today) replaced `signInWithPopup`
+  with `signInWithRedirect` because I reproduced `auth/popup-blocked` in the
+  automated browser. That browser blocks popups **as a sandbox policy** — it
+  was never evidence about the owner's real Chrome. The owner's actual
+  blocker at that moment was the API-key referrer restriction (F-006b), which
+  was fixed separately. So the popup path was fine, and I replaced a working
+  mechanism with one that cannot work on this deployment at all.
+- **Fix**: reverted to `signInWithPopup`, with a strongly-worded comment in
+  `firebase.ts` explaining why redirect must not be reintroduced here. Sign-in
+  errors now throw and are surfaced on the sign-in screen via
+  `describeSignInError()` — including specific, actionable copy for
+  popup-blocked — instead of being swallowed into `console.error`, and
+  user-cancellation is deliberately silent.
+- **Verified by**: `npm run gate` exit 0. Clicked the real sign-in button in
+  a browser and confirmed the popup-blocked case now renders visible,
+  actionable guidance rather than failing silently. NOT verified: a full
+  successful OAuth round-trip, which needs real credentials in a
+  popup-permitting browser — that is the owner's confirmation.
+- **Documented alternatives** if popups ever become unacceptable: proxy
+  `/__/auth/*` from the Express server to the Firebase authDomain, or
+  self-host the sign-in helper. Both make redirect first-party. Neither is
+  needed while popup works.
+
+---
+
 ## Lessons
 
 ```lessons
-findings: 12   folded: 12   filed: 0   reverted: 0
+findings: 13   folded: 13   filed: 0   reverted: 1
 ```
 
 - LESSON class=C-ABSENCE-IS-ADMISSION phase=review severity=MED
@@ -496,3 +537,11 @@ findings: 12   folded: 12   filed: 0   reverted: 0
 - LESSON class=C-BLOCKING-WORK-NOT-SPLIT-BY-URGENCY phase=plan severity=MED
   src=src/App.tsx escape="Post-session evaluation was designed as ONE call returning everything -- headline level, per-error analysis, review outcomes, vocabulary, next focus -- so the learner necessarily waited for the slowest, least urgent part of the analysis before seeing the one thing they actually wanted (their score)."
   gate_missed="The original design optimised for implementation simplicity (one call, one schema, one write) without asking which parts of the payload the user is actually waiting on versus which parts only feed future sessions. Nothing in the charter sweep asks 'is this synchronous work split correctly by urgency', because the classes are oriented to correctness and data-integrity hazards, not perceived latency." generalize="When one call returns both user-facing output and system-maintenance output, split it: the user waits only on their half, the rest runs in parallel/background. Ask of any blocking call -- 'which fields here is the user actually waiting for?' -- and if the answer is a strict subset, that is a two-call design. Applies well beyond LLM calls (reports, dashboards, checkout confirmations)."
+
+- LESSON class=C-VERIFIED-IN-UNREPRESENTATIVE-ENVIRONMENT phase=review severity=HIGH
+  src=src/firebase.ts escape="Reproduced auth/popup-blocked in the automated test browser and treated it as evidence about the owner's real Chrome. It was a sandbox policy of the harness, not a property of real browsers. Acting on it, I replaced a WORKING signInWithPopup with signInWithRedirect -- which cannot work on this deployment at all (cross-origin authDomain + third-party storage blocking) -- and shipped an infinite sign-in loop to production. The owner's real blocker at that moment was an unrelated API-key referrer restriction."
+  gate_missed="I correctly insisted on reproducing rather than guessing (which is the right instinct and caught real bugs elsewhere this session), but never asked whether the REPRODUCTION ENVIRONMENT shares the relevant policies with the user's. An automated/headless browser differs from a real one in exactly the dimensions that break auth: popup blocking, third-party cookies, storage partitioning, autoplay, permissions. Nothing in the process prompted that question." generalize="Before treating a browser/device/runtime reproduction as evidence about a user's environment, name the specific POLICY that produced the symptom and confirm the user's environment shares it. For sandboxed/automated browsers specifically, treat popup-blocking, third-party-cookie, storage-partitioning and permission failures as HARNESS ARTIFACTS by default and require independent confirmation before acting. Corollary, and the more expensive half: when replacing a mechanism the user has NOT reported as broken, the bar is higher than 'the replacement looks more robust in the abstract' -- verify the replacement works in the user's actual deployment topology first, because a working mechanism swapped for a non-working one is a self-inflicted outage."
+
+- LESSON class=C-AUTH-TOPOLOGY-NOT-CHECKED-AGAINST-HOSTING phase=plan severity=MED
+  src=src/firebase.ts escape="signInWithRedirect was adopted without checking the app's authDomain against its serving origin. They differ (firebaseapp.com vs run.app), which is precisely the configuration Firebase documents as broken under third-party storage blocking -- so the failure was predictable from config alone, with no reproduction needed."
+  gate_missed="The charter class 'identity has an enforcing authority' was swept for the SERVER side and (after F-005) for the client credential-acquisition MECHANISM, but never for the client auth TOPOLOGY -- which origins the flow traverses and whether the browser treats them as first- or third-party. That is a third, distinct question from 'does the server verify tokens' and 'can the user obtain one.'" generalize="For any browser auth flow, explicitly diagram which ORIGINS it traverses and mark each as first- or third-party relative to the app's serving origin. Any hop that is third-party is a hard dependency on third-party storage being permitted -- increasingly false by default -- and must be either eliminated (same-origin proxy / custom domain) or avoided (popup-based flows). Check this at adoption time from config, not after a user reports a loop."
