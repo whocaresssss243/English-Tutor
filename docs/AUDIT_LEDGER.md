@@ -87,6 +87,43 @@ first entry, seeded from that sweep.
   `updateDoc` calls are inside `if (sessionId)`; `applyEvaluation` /
   `saveLearnerModel` are not).
 
+---
+
+## 2026-08-01 — post-merge: rules deploy had no tooling to run it — FIXED, VERIFIED
+
+### F-004 — told the user to deploy rules that had no deploy mechanism — FIXED, VERIFIED
+- **Class**: dependency-default verification at intake (of my own deliverable,
+  not a third-party one) — verified the rules *content* was correct and the
+  deploy *order* (rules before client) was correct, but never checked whether
+  the deploy *mechanism* existed in this repo at all.
+- **File**: repo root — `firebase.json` and `.firebaserc` never existed. This
+  repo is an AI Studio export; it shipped `firestore.rules` as a standalone
+  file but never had the Firebase CLI's own project-config files that tell
+  `firebase deploy` which project and which database to target.
+- **Failure scenario**: told the owner to run
+  `firebase deploy --only firestore:rules` in the PR handoff. It failed
+  immediately with "Not in a Firebase app directory" — the CLI had nothing
+  to associate the local checkout with the Firebase project at all.
+  Additionally, this project uses a **named** Firestore database
+  (`ai-studio-d4bcf9cc-0837-4618-b226-a236c65d0a34`, not `(default)`), and
+  `firebase deploy --only firestore:rules` has a
+  [documented open bug](https://github.com/firebase/firebase-tools/issues/10447)
+  where that subtarget silently deploys nothing on a multi-database project
+  while still exiting 0 — so even a naively-added `firebase.json` could have
+  produced a green deploy that changed nothing.
+- **Fix**: added `firebase.json` (explicit `firestore` array entry naming the
+  real database) and `.firebaserc` (project alias). Documented in
+  `ARCHITECTURE.md` to use `firebase deploy --only firestore` (unscoped,
+  which is unaffected by the bug above) rather than the `:rules` subtarget,
+  and to verify via the Console's Rules tab afterward rather than trusting
+  the exit code alone.
+- **Verified by**: read the Firebase CLI's multi-database `firebase.json`
+  schema and the specific `:rules`-subtarget bug report before writing the
+  config, rather than guessing the syntax for something that determines
+  which live database receives security rules. Not verified by an actual
+  deploy — I have no credentials for this Firebase project; the owner must
+  run the command and check the Console themselves.
+
 ### Classes swept with no finding
 - **Issued documents freeze at commit** — N/A, no issued/immutable documents
   in this domain.
@@ -142,7 +179,7 @@ first entry, seeded from that sweep.
 ## Lessons
 
 ```lessons
-findings: 3   folded: 3   filed: 0   reverted: 0
+findings: 4   folded: 4   filed: 0   reverted: 0
 ```
 
 - LESSON class=C-ABSENCE-IS-ADMISSION phase=review severity=MED
@@ -156,3 +193,7 @@ findings: 3   folded: 3   filed: 0   reverted: 0
 - LESSON class=C-SILENT-PARTIAL-WRITE phase=build severity=MED
   src=src/TutorScreen.tsx:208 escape="handleSessionStart() deliberately swallows its own Firestore write failure and returns null so a working voice conversation isn't aborted over a doc-creation hiccup — but nothing told the learner that choice was made, so a session could complete normally and simply not appear in history later, with zero signal why."
   gate_missed="The design decision (degrade gracefully rather than abort) was correct and is still correct; what was missing was the second half of that decision — a degrade must be visible, or it's indistinguishable from data loss to the person it happens to. No existing check enumerates 'places we deliberately swallow an error' and asks whether each one surfaces to the user." generalize="Every deliberate error-swallow (catch-and-return-null/default rather than catch-and-rethrow) is a candidate for this class: the swallow itself is often the right call, but it must be paired with a visible signal proportionate to what's actually lost, traced precisely (as done here: confirmed via grep that aggregate learner progress survives, only the per-session record is lost) rather than assumed."
+
+- LESSON class=C-UNVERIFIED-DEPLOY-MECHANISM phase=ops severity=MED
+  src=firebase.json escape="Handed off a PR recommending 'firebase deploy --only firestore:rules' as the deploy step, verifying only that the rules CONTENT was correct and the rules-before-client ORDER was correct. Never checked whether firebase.json/.firebaserc — the files that let that command run at all — existed in the repo. They didn't; the command failed immediately with 'Not in a Firebase app directory.'"
+  gate_missed="The charter sweep covered the diff that shipped in the PR, but the deploy INSTRUCTION given alongside it was never itself swept as a deliverable — 'verify the artifact is correct' and 'verify the mechanism to apply the artifact exists and works' are different checks, and only the first ran. Compounded by a real external bug: firebase-tools' :rules subtarget can silently no-op on a multi-database project while exiting 0, so even a naive fix here could have produced a false-green deploy." generalize="Any handoff instruction of the shape 'run command X to apply artifact Y' needs X itself verified to exist and work in the target environment, not just Y verified to be correct in isolation — a correct artifact with no working delivery path is exactly as undeployed as a wrong one, and looks identical from the artifact's own diff."

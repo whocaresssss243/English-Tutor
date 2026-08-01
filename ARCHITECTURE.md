@@ -138,6 +138,33 @@ refuse requests when `NODE_ENV=production`.
    evaluation write is rejected and sessions sit on "Scoring…" forever.
 2. Then the app.
 
+### Deploying the rules
+
+This project uses a **named** Firestore database
+(`ai-studio-d4bcf9cc-0837-4618-b226-a236c65d0a34`, from
+`firebase-applet-config.json`), not `(default)`. `firebase.json` declares it
+explicitly:
+
+```json
+{ "firestore": [{ "database": "ai-studio-d4bcf9cc-...", "rules": "firestore.rules" }] }
+```
+
+**Do not run `firebase deploy --only firestore:rules`.** There is a
+[known bug](https://github.com/firebase/firebase-tools/issues/10447) where
+that subtarget can exit 0 and report success on a multi-database project
+while deploying nothing at all. Use the unscoped form instead, which deploys
+correctly:
+
+```bash
+firebase deploy --only firestore
+```
+
+Then verify it actually landed — an exit code alone is not proof, given the
+bug above. Firebase Console → Firestore Database → select the
+`ai-studio-d4bcf9cc-...` database from the dropdown (not the default one) →
+Rules tab → confirm "Last published" is recent and the shown rules match
+`firestore.rules` in this repo.
+
 ## Failure visibility
 
 Three places where a failure is deliberately *not* fatal to the conversation,
