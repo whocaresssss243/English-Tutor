@@ -327,10 +327,77 @@ description alone.
 
 ---
 
+## 2026-08-01 — live conversation not correcting grammar, first genuine end-to-end test
+
+Context: with sign-in and token-minting both fixed, the owner completed two
+full conversations end to end for the first time — evaluation, scorecard, and
+learner-model memory all confirmed working correctly by the owner directly.
+The one thing not working: live grammar correction during the second
+conversation.
+
+### F-009 — the correction budget's scarcity framing applied to recasts, not just explicit corrections
+- **Class**: dependency-default verification at intake, of my own prompt —
+  never load-tested against a real conversation because it's the one part of
+  this product that cannot be exercised in a browser test or a unit test; it
+  needs a real Gemini Live session and a human judging the output.
+- **File**: `src/pedagogy/prompt.ts`, `# CORRECTION POLICY` section.
+- **Failure scenario**: the section opened with "You have a LIMITED
+  CORRECTION BUDGET: at most one explicit correction roughly every 90
+  seconds... corrections spent are corrections that cannot be spent on
+  something more important later" — BEFORE recast was introduced as the
+  lightweight default technique twenty lines later. The word "explicit" was
+  meant to scope the budget to the heaviest technique only (stop-and-ask-
+  for-a-repeat), leaving recast (reuse the correct form naturally in your own
+  reply, no announcement) unlimited. But the section-opening framing — scarce
+  budget, spent resource, stated before recast even appears — reads as
+  governing correction activity in general. A fast, low-latency live model
+  optimized for conversational flow is exactly the kind of model likely to
+  resolve that ambiguity toward the more conservative reading: ration
+  corrections broadly, including the cheap ones that were never meant to be
+  rationed at all. Confirmed by direct owner report after a real conversation,
+  not reproducible any other way — no test in this repo exercises live model
+  behavior, since that requires an actual Gemini Live session.
+- **Fix**: rewrote the section to open with an unambiguous instruction that
+  noticing and recasting is continuous, normal, un-rationed behavior, and
+  moved all scarcity language ("budget", "rationed") down into the EXPLICIT
+  CORRECTION technique specifically, with an explicit line stating recast and
+  elicitation "cost nothing and are not limited by this."
+- **Verified by**: `npm run gate` exit 0 (mechanical — nothing here is
+  unit-testable, since it's prompt content interpreted by a live model, not
+  code with deterministic output). Real verification is the owner's next
+  conversation. This is an intrinsic limit of this class of fix, not a
+  shortcut taken — flagged rather than glossed over.
+
+### F-010 — a learner's saved persona preferences were silently orphaned by the schema migration
+- **Class**: shared-slot ownership / migration completeness — the schema
+  moved a field (`customInstructions`) to a new document location without a
+  path for existing data at the old location to follow it.
+- **File**: `src/pedagogy/learner.ts`.
+- **Failure scenario**: discovered while investigating F-009, not reported
+  directly — the owner's profile still had a "CA Aspirant (Finance/Business)"
+  preset (heavy grammar reinforcement, professional register) saved on the
+  legacy `users/{uid}` document from before this session's rebuild. The new
+  code only ever reads `users/{uid}/state/learner`, so that preference had
+  been silently inert since the first deploy: no error, nothing to notice,
+  the tutor simply reverted to generic default behavior instead of the
+  owner's actual saved preferences.
+- **Fix**: `loadLearnerModel` now checks the legacy location once, only when
+  the new document's `customInstructions` is empty (so it can never clobber a
+  preference already set through the current UI), and folds it in. Self-
+  healing: the next completed session persists it into the new document via
+  the normal save path, so the migration only ever needs to fire once per
+  account.
+- **Verified by**: `npm run gate` exit 0. Confirmed via the actual live
+  Firestore document (`get` on `users/{uid}`, not assumed) that the legacy
+  field and its content genuinely exist for this account, which is what
+  established this was worth fixing rather than a hypothetical gap.
+
+---
+
 ## Lessons
 
 ```lessons
-findings: 9   folded: 9   filed: 0   reverted: 0
+findings: 11   folded: 11   filed: 0   reverted: 0
 ```
 
 - LESSON class=C-ABSENCE-IS-ADMISSION phase=review severity=MED
@@ -368,3 +435,11 @@ findings: 9   folded: 9   filed: 0   reverted: 0
 - LESSON class=C-ERROR-CAUSE-CONFLATED-UNDER-ONE-MESSAGE phase=build severity=MED
   src=src/services/live.ts:91 escape="A single TutorErrorCode (token-failed) covered two causally different failures -- fetch() itself throwing (never reached the server) and a non-2xx HTTP response (reached it, got an error) -- and both were shown to the learner as 'check your internet connection.' When F-007's crash surfaced, the owner was told to check their internet for a bug that was 100% server-side, and had to explicitly say 'even though internet on' before this got corrected."
   gate_missed="F-001 and F-003 earlier this same session established the pattern of giving deliberately different messages for different failure causes (read failure vs empty history; degraded-but-proceeding vs full success) -- but this specific pair of causes (unreachable vs reached-with-error) was never swept the same way, because both routes happened to share one HTTP-fetch code block and it was easier to give them one error code than to split the branch." generalize="Any catch/error-handling block that can be entered via more than one root cause needs a code PER root cause, not per code block -- a shared catch block is a strong hint the codes were merged for implementation convenience rather than because the causes are actually the same from the user's point of view. Sweep every multi-cause catch block in the codebase for this, not just the one a user happened to hit."
+
+- LESSON class=C-PROMPT-SCARCITY-FRAMING-BLEEDS-ACROSS-TECHNIQUES phase=build severity=HIGH
+  src=src/pedagogy/prompt.ts:172 escape="CORRECTION POLICY opened with 'LIMITED CORRECTION BUDGET... corrections spent are corrections that cannot be spent' as the section's first, most prominent statement, intending to scope that scarcity to the EXPLICIT-correction technique only (the word 'explicit' in 'at most one explicit correction' was meant to do that scoping) -- but recast, the lightweight default technique meant to be unlimited, was not introduced until twenty lines later. A live low-latency conversational model resolved the ambiguity toward the more conservative reading and under-corrected broadly, confirmed directly by the owner after a real conversation."
+  gate_missed="This class of bug is close to invisible to every verification method used elsewhere in this session -- tsc cannot check prompt semantics, the 59-check test suite tests learner-model arithmetic not model behavior, and no browser reproduction can exercise a live Gemini Live conversation. The only gate that could have caught this is a real conversation judged by a human, which is exactly what first happened here. This is a structural gap in this product's verification surface, not a one-off miss." generalize="Any prompt section that states a constraint (budget, limit, rationing) needs the constraint's SCOPE stated in the same sentence or immediately adjacent, not established by a qualifying adjective ('explicit') that a fast model skimming for behavioral cues can miss, and not left to be clarified by content introduced many lines later. For prompts specifically: order matters as much as content -- the first framing a model reads anchors its interpretation of everything scoped beneath it, so lead with the disambiguating scope, not the headline constraint. This class cannot be gated by tsc/build/unit-tests at all -- treat 'get a human to actually use the live behavior and report back' as a required, standing verification step for this product, not an optional nice-to-have, precisely because no other check in this repo can substitute for it."
+
+- LESSON class=C-SCHEMA-MIGRATION-LEFT-NO-PATH-FOR-EXISTING-DATA phase=build severity=MED
+  src=src/pedagogy/learner.ts escape="The pedagogical-brain rebuild moved customInstructions from users/{uid} to users/{uid}/state/learner. Existing accounts (this owner's own account, discovered while investigating F-009 not reported directly) had real data at the old location -- a saved persona preset -- that the new code never reads. No error, no visible symptom beyond the tutor quietly not applying preferences it used to apply. Found only by directly reading the live document, not by any code review of the migration itself."
+  gate_missed="The original pre-merge charter sweep (feat/pedagogical-brain) checked NEW-schema correctness extensively (F-001 through F-008 collectively cover a great deal of the new code's behavior) but never asked 'what happens to data that already existed at the OLD location this rebuild is replacing' -- a schema-relocation is a distinct hazard from a schema-EXTENSION (which sessions/adaptSession already handled, per the very first PR's backward-compatibility work) and was not separately enumerated as its own check." generalize="Any change that MOVES a field from one document/table/path to another (not just adds a field) needs an explicit migration-for-existing-data check as its own charter-sweep line item, distinct from 'does the new schema work for new data.' The existing adaptSession precedent in this same codebase should have been the template extended to this case, not just a solved instance of a different, narrower problem (that one was schema EXTENSION-compatible reading, this one needed active migration since the OLD path is never read by new code at all)."

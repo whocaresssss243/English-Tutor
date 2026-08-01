@@ -109,14 +109,28 @@ identical ability.
 
 Encoded in `prompt.ts`. The short version:
 
-- **Budget**: at most one explicit correction per ~90 seconds, never two turns in
-  a row.
-- **Ladder**: recast (default) → elicitation (let them self-correct) → explicit
-  correction with a repetition request (reserved for repeated, high-value errors).
+- **Recast is the default and is UNLIMITED** — reuse the correct form naturally
+  in your own reply, essentially every time you hear a correctable error. No
+  budget, no rationing.
+- **Elicitation** for review-list items and errors the learner can likely fix
+  themselves — let them self-correct rather than telling them.
+- **Explicit correction with a repetition request is the only rationed
+  technique** — at most one per ~90 seconds, never two turns in a row. Reserved
+  for review items recast already failed on, or errors repeated several times
+  in one conversation.
 - **Ignore**: anything more than one CEFR band above the learner, self-corrected
   slips, intelligible accents, and everything in the first minute.
 - **Talk time**: the learner should produce at least twice as many words as the
   tutor. Silence is not filled.
+
+The scarcity language (budget, rationed) was originally stated as the section's
+opening line, before recast was even introduced — a fast, low-latency live
+model reasonably read that as governing correction activity in general and
+under-corrected broadly. Confirmed only by a real conversation (see
+`docs/AUDIT_LEDGER.md` F-009) — **nothing else in this repo can verify prompt
+behavior**: not `tsc`, not the 59-check suite (learner-model arithmetic, not
+model behavior), not a browser test. Treat "have a real conversation and judge
+the output" as a required step after any change to this section, not optional.
 
 ## Running it
 

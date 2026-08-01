@@ -91,10 +91,37 @@ export function hydrate(raw: Partial<LearnerModel> | undefined): LearnerModel {
 }
 
 const learnerDocRef = (uid: string) => doc(db, 'users', uid, 'state', 'learner');
+const profileDocRef = (uid: string) => doc(db, 'users', uid);
+
+/**
+ * One-time migration for accounts that used the app before the learner model
+ * moved to its own document. The old client wrote customInstructions directly
+ * onto users/{uid}; the new one only ever reads users/{uid}/state/learner, so
+ * that field was silently orphaned — a learner's saved persona/topic
+ * preferences (e.g. a saved preset like "CA Aspirant") stopped being applied
+ * with no error and no indication anything had changed.
+ *
+ * Only fills the gap when the new document doesn't already have its own
+ * value, so this can never clobber a preference set through the current UI.
+ */
+async function migrateLegacyCustomInstructions(uid: string, model: LearnerModel): Promise<LearnerModel> {
+  if (model.customInstructions.trim()) return model;
+  try {
+    const profileSnap = await getDoc(profileDocRef(uid));
+    const legacy = profileSnap.data()?.customInstructions;
+    if (typeof legacy === 'string' && legacy.trim()) {
+      return { ...model, customInstructions: legacy };
+    }
+  } catch {
+    // Non-fatal: worst case, the persona preference stays unmigrated this load.
+  }
+  return model;
+}
 
 export async function loadLearnerModel(uid: string): Promise<LearnerModel> {
   const snap = await getDoc(learnerDocRef(uid));
-  return hydrate(snap.exists() ? (snap.data() as Partial<LearnerModel>) : undefined);
+  const model = hydrate(snap.exists() ? (snap.data() as Partial<LearnerModel>) : undefined);
+  return migrateLegacyCustomInstructions(uid, model);
 }
 
 /**
