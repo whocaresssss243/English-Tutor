@@ -480,10 +480,60 @@ appeared — "unrealistic for anybody to wait."
 
 ---
 
+---
+
+## 2026-08-01 — reversed a design decision from earlier today: two calls costs half the daily conversations
+
+Context: F-011 (same day) fixed a real latency defect by splitting evaluation
+into two calls fired in parallel — a free instant scorecard pass plus a
+backgrounded deep pass. That shipped correctly and was verified. What wasn't
+verified, or even considered, was its effect on the OTHER binding constraint:
+this evaluation model is capped at 20 free requests/day, so two calls per
+conversation halved the product's daily capacity to 10 conversations. The
+owner caught this, not a review pass: *"It is not good that we can only have
+10 conversations a day since we are calling the evaluation model twice."*
+
+This is not marked FIXED against a defect in the usual sense — F-011 worked
+exactly as designed. It's a design trade-off reversed at the owner's explicit
+direction, once its full cost was visible. Recorded anyway, because the
+oversight that let it ship unflagged is real and worth generalizing.
+
+### F-013 — reverted the two-call evaluation split back to one call per conversation
+- **Class**: dependency-default verification at intake, applied to my OWN
+  same-day work rather than a third party's. Fixing latency changed a
+  quantity (calls per conversation) that a DIFFERENT constraint (daily quota)
+  was sensitive to, and that sensitivity was never checked before shipping.
+- **File**: `server.ts`, `src/pedagogy/evaluation.ts`, `src/App.tsx`,
+  `src/components/SessionSummary.tsx`.
+- **What shipped instead**: single `/api/evaluate` call per conversation
+  (`QUICK_THINKING_BUDGET`/`DEEP_THINKING_BUDGET` collapsed into one
+  `EVALUATION_THINKING_BUDGET = 1024`, ~5s per the same benchmark F-011 already
+  established). `/api/evaluate/quick`, `QuickEvaluationResult`,
+  `QUICK_EVALUATION_SCHEMA` and the two-phase `SessionSummary` rendering were
+  removed rather than left as dead/unused code.
+- **A better option exists and was investigated, not shipped**: route the fast
+  pass to `gemini-3.1-flash-lite`, confirmed via the project's live quota
+  config to have a genuinely separate free-tier bucket (500 requests/day vs
+  the 20/day this evaluation model shares) — quota-viable on paper for
+  keeping BOTH the instant scorecard AND 20 conversations/day. Not shipped:
+  the project's spend cap was exhausted mid-session (a separate, real
+  constraint outside my control), which blocked benchmarking flash-lite's
+  CEFR-placement quality and consistency against the deep model on the same
+  transcript before routing real learner-facing traffic to it. Shipping an
+  unverified model for a judgment call, on a day already full of regressions
+  from under-verified changes, was the wrong call regardless of how
+  quota-viable the plan looked on paper.
+- **Verified by**: `npm run gate` (typecheck + 60 checks + build) exit 0.
+  Falsified the updated latency guard (`EVALUATION_THINKING_BUDGET = -1` →
+  red, exit 1 → restored → green) before trusting it. Swept the full
+  codebase for dead references to every removed identifier — zero hits.
+
+---
+
 ## Lessons
 
 ```lessons
-findings: 13   folded: 13   filed: 0   reverted: 1
+findings: 14   folded: 14   filed: 0   reverted: 1
 ```
 
 - LESSON class=C-ABSENCE-IS-ADMISSION phase=review severity=MED
@@ -545,3 +595,7 @@ findings: 13   folded: 13   filed: 0   reverted: 1
 - LESSON class=C-AUTH-TOPOLOGY-NOT-CHECKED-AGAINST-HOSTING phase=plan severity=MED
   src=src/firebase.ts escape="signInWithRedirect was adopted without checking the app's authDomain against its serving origin. They differ (firebaseapp.com vs run.app), which is precisely the configuration Firebase documents as broken under third-party storage blocking -- so the failure was predictable from config alone, with no reproduction needed."
   gate_missed="The charter class 'identity has an enforcing authority' was swept for the SERVER side and (after F-005) for the client credential-acquisition MECHANISM, but never for the client auth TOPOLOGY -- which origins the flow traverses and whether the browser treats them as first- or third-party. That is a third, distinct question from 'does the server verify tokens' and 'can the user obtain one.'" generalize="For any browser auth flow, explicitly diagram which ORIGINS it traverses and mark each as first- or third-party relative to the app's serving origin. Any hop that is third-party is a hard dependency on third-party storage being permitted -- increasingly false by default -- and must be either eliminated (same-origin proxy / custom domain) or avoided (popup-based flows). Check this at adoption time from config, not after a user reports a loop."
+
+- LESSON class=C-OPTIMIZED-ONE-CONSTRAINT-WITHOUT-CHECKING-THE-OTHER phase=build severity=HIGH
+  src=server.ts escape="F-011 fixed a real latency defect (217.5s evaluations) by splitting one call into two, fired in parallel, to get the visible wait to ~2s. That shipped correctly. What was never checked: this evaluation model's free tier is capped at 20 requests/day, and two calls per conversation halved the product's daily capacity to 10 conversations -- a cost roughly as large as the latency win was a benefit, and it was never weighed against it, let alone stated to the owner at ship time. The owner caught it, not a review pass, on the very next message."
+  gate_missed="The fix was verified thoroughly on its OWN axis -- latency measured before and after, quality checked, a regression guard added and falsified. No verification step asked 'what else does this change consume more of, and is that thing also scarce?' A fix that is correct and well-verified on the dimension it targets can still be a net negative if it trades against a DIFFERENT binding constraint that nobody checked." generalize="Any fix that changes a QUANTITY of something (calls, writes, reads, messages, retries) -- not just its correctness -- needs an explicit pass asking 'what shared, finite resource does this quantity draw from, and did this change just increase pressure on it.' Do this BEFORE shipping, as part of the fix's own verification, not after the owner notices the bill. This generalizes past API quotas: rate limits, connection pools, storage budgets, even a human reviewer's attention are all finite resources a well-intentioned latency/UX fix can quietly tax harder."
