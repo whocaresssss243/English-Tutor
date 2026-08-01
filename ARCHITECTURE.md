@@ -1,0 +1,167 @@
+# English Tutor — how it works
+
+A live voice English tutor. The learner talks to "Mohi" in real time; Mohi
+adapts to their level, corrects selectively, and remembers what they are working
+on between conversations.
+
+Review and audit findings for this product accumulate in
+[`docs/AUDIT_LEDGER.md`](docs/AUDIT_LEDGER.md) — check it before any
+launch/closure verdict, and fold new findings in there rather than leaving
+them only in a PR description.
+
+## The shape of the system
+
+```
+                    ┌─────────────────────────────────────────┐
+  browser           │  Express (server.ts)  ← GEMINI_API_KEY   │
+  ───────           │  /api/live-token   /api/evaluate         │
+                    └─────────────────────────────────────────┘
+       │  1. POST /api/live-token (Firebase ID token)
+       │     ← short-lived, single-use, config-locked ephemeral token
+       │
+       │  2. WebSocket direct to Gemini Live using that token
+       ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │  mic → AudioWorklet → PCM16 → Live API                    │
+  │  Live API → PCM16 → TutorAudioPlayer → speakers           │
+  │  Live API → inputTranscription  (what the learner said)   │
+  │  Live API → outputTranscription (what Mohi said)          │
+  │  Live API → toolCall            (Mohi's silent notes)     │
+  └──────────────────────────────────────────────────────────┘
+       │  3. on end: POST /api/evaluate
+       ▼
+  learner model updated → users/{uid}/state/learner
+```
+
+**The API key never reaches the browser.** It is held only by `server.ts`, which
+mints ephemeral tokens whose Live config (model, modality, tools, transcription,
+system instruction) is locked server-side. A stolen token can hold one English
+tutoring conversation, once, within two minutes — nothing else.
+
+## The tutoring brain
+
+Four pieces, in `src/pedagogy/`:
+
+| File | Responsibility |
+|---|---|
+| `types.ts` | Domain types: learner model, error ledger, CEFR, metrics |
+| `cefr.ts` | Band definitions and the register the tutor should speak in at each level |
+| `srs.ts` | Spaced repetition over tracked errors (Leitner boxes) |
+| `metrics.ts` | Deterministic transcript statistics — no LLM involved |
+| `prompt.ts` | Assembles the system instruction from the learner's actual state |
+| `tools.ts` | The tutor's silent note-taking functions |
+| `evaluation.ts` | Post-session rubric, schema and normalisation |
+| `learner.ts` | Load/save and the model-update maths |
+
+### 1. It remembers
+
+`users/{uid}/state/learner` holds a CEFR estimate, five smoothed skill scores, a
+streak, topics already covered, and an **error ledger**. Read once at session
+start, written once at session end.
+
+### 2. Corrections are scheduled, not just shown
+
+Every error becomes a ledger item in a Leitner box. Box intervals are 10 minutes
+→ 1 day → 3 → 7 → 16 → 35 days. Items that come due are handed to the tutor with
+an instruction to elicit them *naturally in conversation* — never as a quiz, and
+never revealed to the learner. Produce it correctly and it moves up a box;
+relapse and it drops two and returns quickly.
+
+This is the difference between being corrected and actually learning.
+
+### 3. The tutor takes notes while it listens
+
+Gemini Live can call functions mid-conversation (`NON_BLOCKING`, so nothing
+pauses and the learner hears nothing). Mohi calls `note_error`,
+`note_pronunciation`, `note_review_outcome` and `note_strength` as things happen.
+
+This matters because **speech recognition repairs learner errors**: it is trained
+to emit plausible English, so "he go to school yesterday" frequently arrives as
+"he goes to school yesterday". An evaluator reading only a transcript grades a
+cleaned-up version of the learner. The model that heard the audio does not have
+that problem, and pronunciation exists only in that channel.
+
+### 4. Scoring counts in code and judges in the model
+
+`metrics.ts` computes word counts, mean length of utterance, longest utterance,
+Guiraud lexical diversity, filler rate and talk-time ratio — exactly, every time.
+Fluency is *derived arithmetically* from those and never asked of the LLM.
+
+The LLM is left with what genuinely needs judgment: identifying errors, placing
+the learner on the CEFR scale, and writing feedback. It runs at `temperature: 0`
+against a rate-based rubric (errors per 100 words), so **session length does not
+affect the score** — the previous absolute-deduction rubric meant a learner who
+practised for twenty minutes scored far below one who practised for three, at
+identical ability.
+
+## Correction policy
+
+Encoded in `prompt.ts`. The short version:
+
+- **Budget**: at most one explicit correction per ~90 seconds, never two turns in
+  a row.
+- **Ladder**: recast (default) → elicitation (let them self-correct) → explicit
+  correction with a repetition request (reserved for repeated, high-value errors).
+- **Ignore**: anything more than one CEFR band above the learner, self-corrected
+  slips, intelligible accents, and everything in the first minute.
+- **Talk time**: the learner should produce at least twice as many words as the
+  tutor. Silence is not filled.
+
+## Running it
+
+```bash
+npm install
+npm run dev          # Express + Vite on :3000
+```
+
+`GEMINI_API_KEY` must be set in `.env` (server-side only — see `.env.example`).
+
+```bash
+npm run typecheck    # tsc --noEmit
+npm run build        # vite build
+npm start            # production
+```
+
+### Server authentication
+
+`/api/live-token` and `/api/evaluate` verify a Firebase ID token using the Admin
+SDK via Application Default Credentials. On Cloud Run this needs no
+configuration. Locally, run `gcloud auth application-default login` or set
+`GOOGLE_APPLICATION_CREDENTIALS`. If the Admin SDK cannot initialise, the routes
+refuse requests when `NODE_ENV=production`.
+
+## Deploy order (this matters)
+
+1. **`firestore.rules` first.** Session documents gained fields (`cefr`,
+   `skills`, `metrics`, `errors`, `strengths`, `nextFocus`, `topic`) and the
+   learner model lives at a new path. If the client ships first, every
+   evaluation write is rejected and sessions sit on "Scoring…" forever.
+2. Then the app.
+
+## Failure visibility
+
+Three places where a failure is deliberately *not* fatal to the conversation,
+and what tells the learner about it instead — see `docs/AUDIT_LEDGER.md`
+(F-001..F-003) for the full reasoning:
+
+- **History fails to load**: shown as its own "could not load your progress"
+  screen, never as an empty calendar — a read failure and a genuinely new
+  account must not look the same.
+- **A conversation's session record fails to create**: the conversation
+  proceeds (aborting a working voice session over a Firestore hiccup would be
+  worse), but a banner tells the learner this specific transcript won't be
+  saved. Their overall level and streak are unaffected either way, since that
+  update does not depend on the per-session record.
+- **Settings edited mid-conversation**: the dialog now knows whether a
+  session is actually live (`TutorScreen`'s `onLiveChange` prop) and warns
+  that changes apply next time, rather than assuming one is never in progress.
+
+## Data model
+
+```
+users/{uid}                        profile row for the admin view
+users/{uid}/state/learner          the learner model (read at start, written at end)
+sessions/{id}                      one conversation + its evaluation
+sessions/{id}/messages/{id}        transcript turns
+admins/{uid}                       admin flag
+```

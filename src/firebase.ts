@@ -50,6 +50,14 @@ interface FirestoreErrorInfo {
   }
 }
 
+/**
+ * Log a Firestore failure with enough context to debug a rules rejection.
+ *
+ * This deliberately does NOT throw. It used to, and its main callers are
+ * onSnapshot error callbacks — throwing from those produces an uncaught
+ * exception that React cannot catch, so a transient permission error took the
+ * whole page down instead of degrading to an empty list.
+ */
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
@@ -68,5 +76,4 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     path
   }
   console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
 }

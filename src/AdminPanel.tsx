@@ -4,6 +4,7 @@ import { db, handleFirestoreError, OperationType } from './firebase';
 import { Users, Clock, Trophy, BarChart3, ChevronRight, User as UserIcon, TrendingUp, Settings, X, Save } from 'lucide-react';
 import { format, subDays, isAfter, isSameDay } from 'date-fns';
 import { cn } from './lib/utils';
+import { indexToCefr } from './pedagogy/cefr';
 
 interface UserProfile {
   uid: string;
@@ -18,7 +19,9 @@ interface Session {
   id: string;
   userId: string;
   day: string;
-  score: number | null;
+  /** Renamed from `score`: it is a CEFR-anchored index, not a percentage. */
+  proficiencyIndex: number | null;
+  cefr?: string | null;
   durationSeconds?: number;
   createdAt: number;
 }
@@ -38,9 +41,15 @@ export function AdminPanel() {
     const unsubSessions = onSnapshot(query(collection(db, 'sessions'), orderBy('createdAt', 'desc')), (snap) => {
       setSessions(snap.docs.map(doc => {
         const data = doc.data();
-        return { 
-          id: doc.id, 
-          ...data, 
+        return {
+          id: doc.id,
+          ...data,
+          // Sessions written before the rename stored this as `score`. Without
+          // the fallback every historical session counts as unscored and every
+          // long-standing user's average collapses toward zero.
+          proficiencyIndex: typeof data.proficiencyIndex === 'number'
+            ? data.proficiencyIndex
+            : (typeof data.score === 'number' ? data.score : null),
           createdAt: data.createdAt?.toMillis ? data.createdAt.toMillis() : (typeof data.createdAt === 'number' ? data.createdAt : Date.now())
         } as Session;
       }));
@@ -84,25 +93,27 @@ export function AdminPanel() {
 
   const getUserStats = (userId: string) => {
     const userSessions = sessions.filter(s => s.userId === userId);
-    const scoredSessions = userSessions.filter(s => s.score !== null && s.score !== -1);
-    
-    // Average score (all time)
-    const avgScore = scoredSessions.length > 0 
-      ? Math.round(scoredSessions.reduce((acc, s) => acc + (s.score || 0), 0) / scoredSessions.length)
+    const scoredSessions = userSessions.filter(
+      s => s.proficiencyIndex !== null && s.proficiencyIndex >= 0,
+    );
+
+    // Average level (all time)
+    const avgScore = scoredSessions.length > 0
+      ? Math.round(scoredSessions.reduce((acc, s) => acc + (s.proficiencyIndex || 0), 0) / scoredSessions.length)
       : 0;
 
-    // Monthly score (last 30 days)
+    // Last 30 days
     const thirtyDaysAgo = subDays(new Date(), 30);
     const monthlySessions = scoredSessions.filter(s => isAfter(new Date(s.createdAt), thirtyDaysAgo));
     const monthlyAvg = monthlySessions.length > 0
-      ? Math.round(monthlySessions.reduce((acc, s) => acc + (s.score || 0), 0) / monthlySessions.length)
+      ? Math.round(monthlySessions.reduce((acc, s) => acc + (s.proficiencyIndex || 0), 0) / monthlySessions.length)
       : 0;
 
     // Daily average (average of day-averages)
     const sessionsByDay: {[key: string]: number[]} = {};
     scoredSessions.forEach(s => {
       if (!sessionsByDay[s.day]) sessionsByDay[s.day] = [];
-      sessionsByDay[s.day].push(s.score || 0);
+      sessionsByDay[s.day].push(s.proficiencyIndex || 0);
     });
     const dayAvgs = Object.values(sessionsByDay).map(scores => scores.reduce((a, b) => a + b, 0) / scores.length);
     const dailyAvg = dayAvgs.length > 0 ? Math.round(dayAvgs.reduce((a, b) => a + b, 0) / dayAvgs.length) : 0;
@@ -125,9 +136,14 @@ export function AdminPanel() {
 
   if (loading) return <div className="p-8 text-center flex-1 flex items-center justify-center"><p className="text-xl font-bold text-slate-400 animate-pulse">Loading admin data...</p></div>;
 
-  const globalScoredSessions = sessions.filter(s => s.score !== null && s.score !== -1);
+  const globalScoredSessions = sessions.filter(
+    s => s.proficiencyIndex !== null && s.proficiencyIndex >= 0,
+  );
   const globalAvgScore = globalScoredSessions.length > 0
-    ? Math.round(globalScoredSessions.reduce((a, b) => a + (b.score || 0), 0) / globalScoredSessions.length)
+    ? Math.round(
+        globalScoredSessions.reduce((a, b) => a + (b.proficiencyIndex || 0), 0) /
+          globalScoredSessions.length,
+      )
     : 0;
 
   return (
@@ -156,8 +172,13 @@ export function AdminPanel() {
                   <Trophy className="text-emerald-500 size-6" />
                </div>
                <div>
-                  <p className="text-sm font-bold text-slate-400 uppercase tracking-wider">Avg Global Score</p>
-                  <p className="text-2xl font-bold text-slate-800">{globalAvgScore}%</p>
+                  <p className="text-sm font-bold text-slate-400 uppercase tracking-wider">Avg Level</p>
+                  <p className="text-2xl font-bold text-slate-800">
+                    {indexToCefr(globalAvgScore)}{' '}
+                    <span className="text-base text-slate-400 font-medium tabular-nums">
+                      {globalAvgScore}/100
+                    </span>
+                  </p>
                </div>
             </div>
             <div className="bg-white p-6 rounded-[32px] border border-slate-100 shadow-sm flex items-center gap-4">
@@ -223,9 +244,9 @@ export function AdminPanel() {
                               <td className="p-4">
                                  <div className="flex flex-col">
                                     <span className={cn("text-sm font-bold", stats.dailyAvg >= 70 ? "text-emerald-600" : stats.dailyAvg >= 40 ? "text-amber-600" : "text-slate-700")}>
-                                       {stats.dailyAvg}% / {stats.monthlyAvg}%
+                                       {indexToCefr(stats.dailyAvg)} ({stats.dailyAvg}) / {indexToCefr(stats.monthlyAvg)} ({stats.monthlyAvg})
                                     </span>
-                                    <span className="text-[10px] text-slate-400 font-bold uppercase">Daily / Monthly</span>
+                                    <span className="text-[10px] text-slate-400 font-bold uppercase">Daily / Monthly level</span>
                                  </div>
                               </td>
                               <td className="p-4">

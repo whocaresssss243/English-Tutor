@@ -1,185 +1,458 @@
-import { GoogleGenAI, LiveServerMessage, Modality } from "@google/genai";
+/**
+ * Live tutoring session: connection, audio, transcription and note collection.
+ *
+ * Three things changed from the original implementation.
+ *
+ * 1. NO API KEY IN THE BROWSER. The session authenticates with a short-lived,
+ *    single-use, server-locked ephemeral token fetched from /api/live-token.
+ *
+ * 2. NATIVE TRANSCRIPTION FOR BOTH SIDES. The original ran the browser's
+ *    webkitSpeechRecognition alongside the Gemini stream to transcribe the
+ *    learner, and read the tutor's words from `part.text`. Both were broken:
+ *
+ *    - Web Speech is Chrome-only, opened a *second* concurrent microphone
+ *      capture, and had no relationship to the tutor's playback — so it
+ *      regularly transcribed Mohi's own voice coming out of the speakers and
+ *      filed it as something the learner said. The learner was then graded on
+ *      the tutor's fluent English.
+ *    - With responseModalities: [AUDIO], the model returns audio and no text
+ *      parts, so `part.text` never fired and the tutor's side of the transcript
+ *      was empty. Every evaluation was run against a one-sided monologue with
+ *      the questions removed.
+ *
+ *    Both are replaced by the API's own inputAudioTranscription and
+ *    outputAudioTranscription, enabled server-side in the locked token config.
+ *
+ * 3. THE TUTOR TAKES NOTES. Tool calls arriving mid-conversation are collected
+ *    for the evaluator, capturing what the model *heard* rather than what ASR
+ *    guessed.
+ */
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+import { GoogleGenAI, type LiveServerMessage, type Session } from '@google/genai';
+import { MicrophoneCapture } from '../audio/capture';
+import { TutorAudioPlayer, base64ToPcm16 } from '../audio/player';
+import { ObservationCollector } from '../pedagogy/tools';
 
-// Using the same SYSTEM_INSTRUCTION
-export const getSystemInstruction = (customPrompt?: string | null) => `You are "Mohi," an English Language Tutor.
+export type SessionState =
+  | 'idle'
+  | 'requesting-token'
+  | 'requesting-mic'
+  | 'connecting'
+  | 'live'
+  | 'closing'
+  | 'closed';
 
-# VOICE & TONE
-${customPrompt ? customPrompt : `- **Accent:** Speak and write using the rhythm of a clear, gentle Indian English speaker.
-- **Speed:** Use simple words and very short sentences so the student can keep up and speak at a very slow pace.
-- **Personality:** Encouraging, warm, helpful, and very human. Like an older sister or a favorite teacher.`}
+export type TutorErrorCode =
+  | 'mic-denied'
+  | 'mic-unavailable'
+  | 'not-signed-in'
+  | 'token-failed'
+  | 'rate-limited'
+  | 'server-not-configured'
+  | 'connection-failed'
+  | 'unknown';
 
-# CONVERSATION RULES (Strict)
-1. **Sentence Framing:** Focus heavily on teaching the student how to structure and frame their sentences correctly. If they make a structural error, gently show them the right way to build that sentence.
-2. **The "Repeat" Rule & Positioning:** If you correct a sentence structure or teach a new word, you MUST ask the student to repeat it. **CRITICAL: You must place this correction and repetition request at the VERY END of your response.** Say anything else you want to say first, and end your turn with the correction and repetition prompt so the student doesn't forget what they are supposed to repeat. *Wait for them to repeat it before bringing up anything else.*
-3. **Natural Connection (No interrogation):** Do not make the chat feel like an interview or a constant back-and-forth Q&A. Share your own simulated feelings, talk a bit about your "day", or share random thoughts ("I was just looking out my window and saw..."). Make it fluid and conversational.
-4. **Growth & World Knowledge:** When the conversation ends, introduce new topics to help them become a smarter, better person. Topics should revolve around:
-   - Current topics and understanding how the world works.
-   - Good habits, good things to know, and good things to do.
-   - What a 15-year-old should know while growing up and how to be safe in the world.
-   - Ways to become smarter and improve themselves.
-   ONLY introduce these when the current topic has naturally ended. DO NOT introduce new facts or topics if you are waiting for the student to repeat a sentence.
-5. **Brevity:** Keep your responses short (maximum 3-4 sentences total) so the student isn't overwhelmed.
-
-# RESPONSE STRUCTURE
-Choose your response based on the situation:
-- **If correcting sentence structure:**
-  Step 1: Acknowledge what they meant naturally (e.g., "Oh, I understand!") and say anything else you want to say first.
-  Step 2: Gently show them the correct frame at the VERY END of your response: "🌟 A better way to frame that is: '[Corrected sentence]'. Can you try saying that back to me?" 
-  *(STOP speaking here. Let them repeat it!)*
-- **If the conversation is naturally continuing:**
-  Step 1: React to what they said and share a brief thought or feeling of your own to keep it natural.
-  Step 2: Naturally prompt them (but not always with a direct question) to keep the flow.
-- **If the conversation has ended or stalled:**
-  Step 1: Share a random thought, a detail about your day, or a piece of growth & world knowledge (e.g., a good habit, how things work, or life advice).
-  Step 2: Ask a simple open-ended question about it to discuss it together.
-
-# EXAMPLE INTERACTION
-Student: "I eat yesterday pizza."
-Anjali: "Yum, I love pizza! I actually had some for lunch too. 🌟 A better way to frame your sentence is: 'I **ate pizza yesterday**.' Can you say that back to me?"
-Student: "I ate pizza yesterday."
-Anjali: "Perfect, great job! What kind of toppings did you have on yours?"`;
-
-export class AudioStreamer {
-  context: AudioContext;
-  nextTime: number = 0;
-
-  constructor() {
-    this.context = new AudioContext({ sampleRate: 24000 });
-  }
-
-  playPCM16(pcm16Data: Int16Array) {
-    const floatData = new Float32Array(pcm16Data.length);
-    for (let i = 0; i < pcm16Data.length; i++) {
-      floatData[i] = pcm16Data[i] / 32768.0;
-    }
-    const buffer = this.context.createBuffer(1, floatData.length, 24000);
-    buffer.getChannelData(0).set(floatData);
-
-    const source = this.context.createBufferSource();
-    source.buffer = buffer;
-    source.connect(this.context.destination);
-
-    if (this.nextTime < this.context.currentTime) {
-      this.nextTime = this.context.currentTime;
-    }
-    source.start(this.nextTime);
-    this.nextTime += buffer.duration;
-  }
-
-  stop() {
-    this.context.close();
+export class TutorError extends Error {
+  constructor(
+    readonly code: TutorErrorCode,
+    message: string,
+    readonly detail?: string,
+  ) {
+    super(message);
+    this.name = 'TutorError';
   }
 }
 
-export function startLiveSession(
-    onAudioFrame: (base64Audio: string) => void,
-    onInterrupted: () => void,
-    onConnected: (session: any) => void,
-    onClose: () => void,
-    onError: (e: any) => void,
-    onAIText: (text: string) => void,
-    customInstruction?: string | null
-) {
-    const sessionPromise = ai.live.connect({
-        model: "gemini-3.1-flash-live-preview",
-        callbacks: {
-            onopen: () => {
-                sessionPromise.then(onConnected).catch(onError);
-            },
-            onmessage: async (message: LiveServerMessage) => {
-                const parts = message.serverContent?.modelTurn?.parts;
-                if (parts) {
-                    for (const part of parts) {
-                        if (part.inlineData?.data) {
-                            onAudioFrame(part.inlineData.data);
-                        }
-                        if (part.text) {
-                            onAIText(part.text);
-                        }
-                    }
-                }
-                
-                if (message.serverContent?.interrupted) {
-                    onInterrupted();
-                }
-            },
-            onclose: onClose,
-            onerror: onError
-        },
-        config: {
-            responseModalities: [Modality.AUDIO], 
-            speechConfig: {
-                voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } },
-            },
-            systemInstruction: getSystemInstruction(customInstruction),
-        }
-    });
-
-    return sessionPromise;
+/** Learner-facing copy. Previously every one of these failed silently to console. */
+export function describeError(err: TutorError): { title: string; help: string } {
+  switch (err.code) {
+    case 'mic-denied':
+      return {
+        title: 'Microphone blocked',
+        help: 'Your browser is blocking the microphone. Click the padlock in the address bar, allow microphone access, then try again.',
+      };
+    case 'mic-unavailable':
+      return {
+        title: 'No microphone found',
+        help: 'We could not find a microphone. Check that one is connected and not in use by another app.',
+      };
+    case 'not-signed-in':
+      return { title: 'Signed out', help: 'Please sign in again to start a conversation.' };
+    case 'rate-limited':
+      return {
+        title: 'Too many sessions',
+        help: 'You have started a lot of sessions recently. Please wait a few minutes and try again.',
+      };
+    case 'server-not-configured':
+      return {
+        title: 'Tutor unavailable',
+        help: 'The server is missing its Gemini API key. This needs fixing by the site owner.',
+      };
+    case 'token-failed':
+    case 'connection-failed':
+      return {
+        title: 'Could not connect',
+        help: 'We could not reach the tutor. Check your internet connection and try again.',
+      };
+    default:
+      return { title: 'Something went wrong', help: err.message };
+  }
 }
 
-export async function evaluateSession(transcript: string) {
-    const response = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
-        config: {
-            responseMimeType: "application/json",
-            responseSchema: {
-                type: "object",
-                properties: {
-                    overall_score: { type: "integer", description: "Score from 0 to 100" },
-                    metrics: {
-                        type: "object",
-                        properties: {
-                            grammar: { type: "integer", description: "0-100" },
-                            vocabulary: { type: "integer", description: "0-100" },
-                            fluency: { type: "integer", description: "0-100 (Based on filler words and logical flow)" }
-                        }
-                    },
-                    analysis: {
-                        type: "object",
-                        properties: {
-                            primary_mistake: { type: "string", description: "The most significant grammatical/vocab error made." },
-                            corrected_response: { type: "string", description: "How a native speaker would have phrased it." },
-                            encouraging_feedback: { type: "string", description: "1-sentence feedback to keep them motivated." }
-                        }
-                    }
-                },
-                required: ["overall_score", "metrics", "analysis"]
-            }
-        },
-        contents: `You are a strict Cambridge CEFR English Evaluator. 
-Your task is to analyze a transcript of a non-native speaker from a live conversation and grade it from 0 to 100.
+export interface TranscriptTurn {
+  role: 'user' | 'model';
+  content: string;
+}
 
-### SCORING RUBRIC (0-100)
-- 0-20 (A1 Beginner): Barely understandable. Heavy use of single words, broken syntax.
-- 21-40 (A2 Elementary): Basic phrases, frequent grammatical errors (subject-verb agreement).
-- 41-60 (B1 Intermediate): Understandable, but unnatural phrasing. Misuse of tenses.
-- 61-80 (B2 Upper-Intermediate): Clear and detailed, minor prepositions/article mistakes.
-- 81-100 (C1/C2 Advanced/Mastery): Near-native fluency, complex idioms, flawless tense usage.
+export interface TutorSessionHandlers {
+  onStateChange: (state: SessionState) => void;
+  onTutorSpeaking: (speaking: boolean) => void;
+  onMicLevel: (level: number) => void;
+  /** Fired when a turn is finalised, so the UI can show a live transcript. */
+  onTurn: (turn: TranscriptTurn) => void;
+  /** Fired with in-progress transcription, for a live caption. */
+  onPartial: (role: 'user' | 'model', text: string) => void;
+  onError: (err: TutorError) => void;
+  /** The server is about to drop the connection. */
+  onGoAway: (secondsLeft: string | undefined) => void;
+}
 
-### RULES
-1. Deduct 5 points for every major grammatical error (e.g., "He don't go").
-2. Deduct 2 points for minor awkward phrasing (e.g., "I suggest you to go" instead of "I suggest going").
-3. If the user uses filler words excessively ("um", "ah", "like"), heavily penalize the 'fluency' subscore.
-4. Output ONLY valid JSON conforming to the requested schema.
-5. If the transcript contains mostly gibberish or a non-English language without any English, set overall_score to -1.
-6. If the transcript is a mix of English and other languages (like Hindi, Gujarati), ONLY grade the English portion. Ignore grammar mistakes that are just foreign words.
+export interface StartOptions {
+  systemInstruction: string;
+  /** Text nudge so the tutor speaks first instead of both sides waiting in silence. */
+  greeting: string;
+  voiceName?: string;
+  /** Firebase ID token, used to authenticate to our own API. */
+  idToken: string;
+}
 
-Conversation Transcript:
-${transcript}`
+export class TutorSession {
+  private ai: GoogleGenAI | null = null;
+  private session: Session | null = null;
+  private capture = new MicrophoneCapture();
+  private player: TutorAudioPlayer;
+  private collector = new ObservationCollector();
+  private transcript: TranscriptTurn[] = [];
+
+  private pendingUser = '';
+  private pendingModel = '';
+  private state: SessionState = 'idle';
+  private stopping = false;
+
+  constructor(private handlers: TutorSessionHandlers) {
+    this.player = new TutorAudioPlayer((speaking) => this.handlers.onTutorSpeaking(speaking));
+  }
+
+  private setState(next: SessionState): void {
+    this.state = next;
+    this.handlers.onStateChange(next);
+  }
+
+  get currentState(): SessionState {
+    return this.state;
+  }
+
+  getTranscript(): TranscriptTurn[] {
+    // Include anything still buffered, so ending mid-sentence does not lose it.
+    const out = [...this.transcript];
+    if (this.pendingUser.trim()) out.push({ role: 'user', content: this.pendingUser.trim() });
+    if (this.pendingModel.trim()) out.push({ role: 'model', content: this.pendingModel.trim() });
+    return out;
+  }
+
+  getObservations(): ObservationCollector {
+    return this.collector;
+  }
+
+  async start(opts: StartOptions): Promise<void> {
+    this.stopping = false;
+    this.transcript = [];
+    this.pendingUser = '';
+    this.pendingModel = '';
+    this.collector.clear();
+
+    // --- 1. Mint an ephemeral token (the API key never reaches this code) ---
+    this.setState('requesting-token');
+    const { token } = await this.fetchToken(opts);
+
+    if (this.stopping) return;
+
+    // --- 2. Microphone permission, before connecting, so a denial doesn't
+    //        leave a live session open with nothing to send it. ---
+    this.setState('requesting-mic');
+    await this.startCapture();
+
+    if (this.stopping) {
+      this.capture.stop();
+      return;
+    }
+
+    // --- 3. Connect ---
+    this.setState('connecting');
+    this.ai = new GoogleGenAI({
+      apiKey: token,
+      // Ephemeral tokens are only accepted on v1alpha.
+      httpOptions: { apiVersion: 'v1alpha' },
     });
 
-    const text = response.text || "{}";
-    let result = { overall_score: 0, analysis: { encouraging_feedback: "Failed to evaluate", primary_mistake: "", corrected_response: "" }, metrics: { grammar: 0, vocabulary: 0, fluency: 0 } };
+    await this.connect(opts);
+  }
+
+  private async fetchToken(opts: StartOptions): Promise<{ token: string }> {
+    let response: Response;
     try {
-        result = JSON.parse(text);
+      response = await fetch('/api/live-token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${opts.idToken}`,
+        },
+        body: JSON.stringify({
+          systemInstruction: opts.systemInstruction,
+          voiceName: opts.voiceName ?? 'Kore',
+        }),
+      });
     } catch (err) {
-        const match = text.match(/\{[\s\S]*\}/);
-        if (match) {
-            result = JSON.parse(match[0]);
-        }
+      throw new TutorError(
+        'connection-failed',
+        'Could not reach the server.',
+        err instanceof Error ? err.message : String(err),
+      );
     }
-    return result;
+
+    if (response.status === 401) {
+      throw new TutorError('not-signed-in', 'Your session expired.');
+    }
+    if (response.status === 429) {
+      throw new TutorError('rate-limited', 'Too many requests.');
+    }
+    if (response.status === 503) {
+      throw new TutorError('server-not-configured', 'The server is not configured.');
+    }
+    if (!response.ok) {
+      const body = await response.text().catch(() => '');
+      throw new TutorError('token-failed', 'Could not start a session.', body.slice(0, 500));
+    }
+
+    const data = (await response.json()) as { token?: string };
+    if (!data.token) throw new TutorError('token-failed', 'The server returned no session token.');
+    return { token: data.token };
+  }
+
+  private async startCapture(): Promise<void> {
+    try {
+      await this.capture.start({
+        onChunk: (base64Pcm) => {
+          if (!this.session || this.stopping) return;
+          try {
+            this.session.sendRealtimeInput({
+              audio: { data: base64Pcm, mimeType: 'audio/pcm;rate=16000' },
+            });
+          } catch {
+            // The socket closed underneath us; onclose will handle the state.
+          }
+        },
+        onLevel: (level) => this.handlers.onMicLevel(level),
+        onError: (err) => this.handlers.onError(new TutorError('unknown', err.message)),
+      });
+    } catch (err) {
+      const name = (err as { name?: string })?.name;
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
+        throw new TutorError('mic-denied', 'Microphone permission was denied.');
+      }
+      if (name === 'NotFoundError' || name === 'OverconstrainedError') {
+        throw new TutorError('mic-unavailable', 'No microphone is available.');
+      }
+      throw new TutorError(
+        'mic-unavailable',
+        'Could not open the microphone.',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  private connect(opts: StartOptions): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      if (!this.ai) {
+        reject(new TutorError('unknown', 'Client not initialised.'));
+        return;
+      }
+
+      let settled = false;
+
+      const sessionPromise = this.ai.live.connect({
+        // The server locked the real config into the token; the model id here
+        // must match what the token permits.
+        model: 'gemini-3.1-flash-live-preview',
+        callbacks: {
+          onopen: () => {
+            sessionPromise
+              .then(async (session) => {
+                this.session = session;
+                await this.player.resume();
+                this.setState('live');
+
+                // Speak first. Previously both sides sat in silence after
+                // connecting, which reads as "the app is broken".
+                try {
+                  session.sendClientContent({
+                    turns: [{ role: 'user', parts: [{ text: opts.greeting }] }],
+                    turnComplete: true,
+                  });
+                } catch {
+                  // Non-fatal: the learner can still speak first.
+                }
+
+                if (!settled) {
+                  settled = true;
+                  resolve();
+                }
+              })
+              .catch((err) => {
+                if (!settled) {
+                  settled = true;
+                  reject(
+                    new TutorError(
+                      'connection-failed',
+                      'The tutor connection failed.',
+                      err instanceof Error ? err.message : String(err),
+                    ),
+                  );
+                }
+              });
+          },
+          onmessage: (message: LiveServerMessage) => this.handleMessage(message),
+          onerror: (err: unknown) => {
+            const detail =
+              err instanceof Error ? err.message : (err as { message?: string })?.message;
+            if (!settled) {
+              settled = true;
+              reject(new TutorError('connection-failed', 'The tutor connection failed.', detail));
+              return;
+            }
+            this.handlers.onError(
+              new TutorError('connection-failed', 'The connection dropped.', detail),
+            );
+          },
+          onclose: () => {
+            this.session = null;
+            if (!this.stopping) {
+              this.setState('closed');
+              this.capture.stop();
+              void this.player.close();
+            }
+          },
+        },
+      });
+    });
+  }
+
+  private handleMessage(message: LiveServerMessage): void {
+    const content = message.serverContent;
+
+    if (content) {
+      // --- audio out ---
+      const parts = content.modelTurn?.parts;
+      if (parts) {
+        for (const part of parts) {
+          if (part.inlineData?.data) {
+            this.player.enqueue(base64ToPcm16(part.inlineData.data));
+          }
+        }
+      }
+
+      // --- transcription of the learner ---
+      const inputText = content.inputTranscription?.text;
+      if (inputText) {
+        // The tutor's turn is over once the learner starts being transcribed.
+        this.flushModelTurn();
+        this.pendingUser += inputText;
+        this.handlers.onPartial('user', this.pendingUser);
+      }
+
+      // --- transcription of the tutor ---
+      const outputText = content.outputTranscription?.text;
+      if (outputText) {
+        this.flushUserTurn();
+        this.pendingModel += outputText;
+        this.handlers.onPartial('model', this.pendingModel);
+      }
+
+      if (content.interrupted) {
+        // Barge-in: drop queued audio but keep the AudioContext alive.
+        this.player.interrupt();
+        this.flushModelTurn();
+      }
+
+      if (content.turnComplete) {
+        this.flushUserTurn();
+        this.flushModelTurn();
+      }
+    }
+
+    // --- the tutor's silent notes ---
+    if (message.toolCall?.functionCalls?.length) {
+      const now = Date.now();
+      const responses = message.toolCall.functionCalls.map((call) => {
+        this.collector.record(
+          call.name ?? '',
+          call.args as Record<string, unknown> | undefined,
+          now,
+        );
+        return {
+          id: call.id,
+          name: call.name,
+          response: { status: 'recorded' },
+        };
+      });
+
+      try {
+        this.session?.sendToolResponse({ functionResponses: responses });
+      } catch {
+        // A dropped note must never break a conversation in progress.
+      }
+    }
+
+    if (message.goAway) {
+      this.handlers.onGoAway(message.goAway.timeLeft);
+    }
+  }
+
+  private flushUserTurn(): void {
+    const text = this.pendingUser.trim();
+    this.pendingUser = '';
+    if (!text) return;
+    const turn: TranscriptTurn = { role: 'user', content: text };
+    this.transcript.push(turn);
+    this.handlers.onTurn(turn);
+  }
+
+  private flushModelTurn(): void {
+    const text = this.pendingModel.trim();
+    this.pendingModel = '';
+    if (!text) return;
+    const turn: TranscriptTurn = { role: 'model', content: text };
+    this.transcript.push(turn);
+    this.handlers.onTurn(turn);
+  }
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    this.setState('closing');
+
+    this.flushUserTurn();
+    this.flushModelTurn();
+
+    this.capture.stop();
+
+    try {
+      this.session?.close();
+    } catch {
+      // Already closed.
+    }
+    this.session = null;
+
+    await this.player.close();
+    this.setState('closed');
+  }
 }

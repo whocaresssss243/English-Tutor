@@ -24,9 +24,14 @@ service cloud.firestore {
       return resource.data;
     }
 
+    // Session documents gained several fields (cefr, skills, metrics, errors,
+    // strengths, nextFocus, topic), so the size ceiling has to rise with them.
+    // ORDERING NOTE: this file must be deployed BEFORE the new client ships.
+    // If the client writes fields the rules still reject, every evaluation is
+    // silently discarded and sessions sit on "Scoring…" forever.
     function isValidSession(data) {
-      return data.size() >= 3 && data.size() <= 8
-        && data.userId is string 
+      return data.size() >= 3 && data.size() <= 16
+        && data.userId is string
         && data.day is string && data.day.size() <= 20
         && (data.createdAt is timestamp || data.createdAt is int);
     }
@@ -34,28 +39,53 @@ service cloud.firestore {
     match /users/{userId} {
       allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
       allow write: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+
+      // The learner model: CEFR estimate, skill scores, error ledger with its
+      // review schedule, vocabulary and streak.
+      match /state/{docId} {
+        allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+        allow write: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      }
     }
 
     match /admins/{userId} {
-      allow read: if isSignedIn();
+      // Previously `allow read: if isSignedIn()`, which let any signed-in user
+      // probe this collection for arbitrary uids to discover who the admins
+      // are. A user only ever needs to check their own row.
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
     }
 
     match /sessions/{sessionId} {
       allow read, list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
-      
-      allow create: if isSignedIn() 
-        && incoming().userId == request.auth.uid 
+
+      allow create: if isSignedIn()
+        && incoming().userId == request.auth.uid
         && isValidSession(incoming());
-        
-      allow update: if isSignedIn() 
+
+      allow update: if isSignedIn()
         && (existing().userId == request.auth.uid || isAdmin())
-        && (isAdmin() || (incoming().userId == existing().userId && incoming().diff(existing()).affectedKeys().hasOnly(['score', 'feedback', 'metrics', 'analysis', 'durationSeconds'])));
-        
+        && (isAdmin() || (
+          incoming().userId == existing().userId
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'proficiencyIndex',
+            'cefr',
+            'skills',
+            'metrics',
+            'errors',
+            'strengths',
+            'feedback',
+            'nextFocus',
+            'topic',
+            'durationSeconds'
+          ])
+        ));
+
       allow delete: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
 
       match /messages/{messageId} {
-        allow read, list: if isSignedIn() && (get(/databases/$(database)/documents/sessions/$(sessionId)).data.userId == request.auth.uid || isAdmin());
-        allow create: if isSignedIn() 
+        allow read, list: if isSignedIn()
+          && (get(/databases/$(database)/documents/sessions/$(sessionId)).data.userId == request.auth.uid || isAdmin());
+        allow create: if isSignedIn()
           && (get(/databases/$(database)/documents/sessions/$(sessionId)).data.userId == request.auth.uid || isAdmin())
           && incoming().size() >= 3 && incoming().size() <= 4
           && incoming().role is string && incoming().role.size() <= 10
