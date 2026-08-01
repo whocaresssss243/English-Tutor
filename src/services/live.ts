@@ -46,10 +46,14 @@ export type TutorErrorCode =
   | 'mic-denied'
   | 'mic-unavailable'
   | 'not-signed-in'
-  | 'token-failed'
   | 'rate-limited'
   | 'server-not-configured'
   | 'connection-failed'
+  /** The server was reached and responded — with an error. Distinct from
+   * connection-failed (never reached it at all), which matters because
+   * "check your internet" is actively wrong advice when a real HTTP
+   * response came back; the internet plainly worked. */
+  | 'server-error'
   | 'unknown';
 
 export class TutorError extends Error {
@@ -88,11 +92,15 @@ export function describeError(err: TutorError): { title: string; help: string } 
         title: 'Tutor unavailable',
         help: 'The server is missing its Gemini API key. This needs fixing by the site owner.',
       };
-    case 'token-failed':
     case 'connection-failed':
       return {
         title: 'Could not connect',
         help: 'We could not reach the tutor. Check your internet connection and try again.',
+      };
+    case 'server-error':
+      return {
+        title: 'Could not start the conversation',
+        help: 'The tutor reached our server, but something went wrong there. Please try again — if this keeps happening, let the site owner know.',
       };
     default:
       return { title: 'Something went wrong', help: err.message };
@@ -231,11 +239,11 @@ export class TutorSession {
     }
     if (!response.ok) {
       const body = await response.text().catch(() => '');
-      throw new TutorError('token-failed', 'Could not start a session.', body.slice(0, 500));
+      throw new TutorError('server-error', 'Could not start a session.', body.slice(0, 500));
     }
 
     const data = (await response.json()) as { token?: string };
-    if (!data.token) throw new TutorError('token-failed', 'The server returned no session token.');
+    if (!data.token) throw new TutorError('server-error', 'The server returned no session token.');
     return { token: data.token };
   }
 

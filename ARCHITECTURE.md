@@ -35,8 +35,19 @@ them only in a PR description.
 
 **The API key never reaches the browser.** It is held only by `server.ts`, which
 mints ephemeral tokens whose Live config (model, modality, tools, transcription,
-system instruction) is locked server-side. A stolen token can hold one English
-tutoring conversation, once, within two minutes — nothing else.
+system instruction) is locked server-side, via `liveConnectConstraints` alone —
+setting that already locks every field named inside it. A stolen token can hold
+one English tutoring conversation, once, within two minutes — nothing else.
+
+Do **not** add `lockAdditionalFields` to that call. It's redundant (everything
+that needs locking is already named in `liveConnectConstraints.config`) and,
+specifically when combined with `tools` being present, the live API rejects the
+request outright with `field_mask is invalid for BidiGenerateContentSetup`
+(400). This broke every conversation on the first real deploy — see
+`docs/AUDIT_LEDGER.md` F-007 for the isolation that found it. If you need to
+re-add it for some new reason, test against a live token mint call first, not
+just against the SDK's doc examples (which show it in isolation, never
+combined with `tools`).
 
 ## The tutoring brain
 
@@ -181,16 +192,31 @@ service under a new name:
    under the same Firebase project. Only ever **add** a domain there — never
    script a bulk update to that list, since a mistake in the request body
    would silently break sign-in for everything else on it too.
+3. **Also check the API key's own referrer restrictions** — a separate
+   allowlist on a separate API (`apikeys.googleapis.com`, not
+   `identitytoolkit.googleapis.com`), and just as easy to miss (see
+   `docs/AUDIT_LEDGER.md` F-006b — it *was* missed, the first time). Google
+   Cloud Console → APIs & Services → Credentials → the "Browser key" whose
+   value matches `firebaseConfig.apiKey` (there are two similarly-named
+   Browser keys on this project — match the full key string, or at least
+   several characters from the *end*, not the start: every key of this type
+   shares the same `AIzaSy` prefix, so the start never distinguishes them) →
+   Website restrictions → Add an item → the same `.run.app` URL, wrapped as
+   `*<url>/*` to match the existing entries' pattern. This key is shared with
+   `biteaze.com` (real production traffic) — same rule as above, only ever
+   add a row, never script a replacement of the list.
 
-This is a one-time step per service name — redeploying the *same* service
+Both are one-time steps per service name — redeploying the *same* service
 name (e.g. `gcloud run deploy english-tutor ...` again to ship new code)
-reuses the same URL and does not need this repeated.
+reuses the same URL and does not need either repeated. If a *new* service
+name is ever introduced, assume there may be more gating allowlists than
+just these two and check rather than stopping at the first one found.
 
 ## Failure visibility
 
 Places where a failure is deliberately *not* fatal to the surrounding flow,
 and what tells the user about it instead — see `docs/AUDIT_LEDGER.md`
-(F-001..F-003, F-005) for the full reasoning:
+(F-001..F-003, F-005, F-008) for the full reasoning:
 
 - **History fails to load**: shown as its own "could not load your progress"
   screen, never as an empty calendar — a read failure and a genuinely new
