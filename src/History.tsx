@@ -1,338 +1,644 @@
-import React, { useState, useEffect } from 'react';
-import { Calendar as CalendarIcon, Brain, TrendingUp, Trophy, ChevronLeft, ChevronRight, MessageSquare } from 'lucide-react';
-import { 
-  format, 
-  parseISO, 
-  startOfMonth, 
-  endOfMonth, 
-  startOfWeek, 
-  endOfWeek, 
-  eachDayOfInterval,
-  isSameMonth,
-  isSameDay,
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ArrowRight,
+  Calendar as CalendarIcon,
+  ChevronLeft,
+  ChevronRight,
+  Flame,
+  Loader2,
+  MessageSquare,
+  Sparkles,
+  Target,
+} from 'lucide-react';
+import {
   addMonths,
-  subMonths
+  eachDayOfInterval,
+  endOfMonth,
+  endOfWeek,
+  format,
+  isSameDay,
+  isSameMonth,
+  parseISO,
+  startOfMonth,
+  startOfWeek,
+  subMonths,
 } from 'date-fns';
-import { cn } from './lib/utils';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
-import { collection, query, where, orderBy, getDocs, onSnapshot } from 'firebase/firestore';
+import {
+  CartesianGrid,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { collection, getDocs, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 
-interface Session {
+import { cn } from './lib/utils';
+import { auth, db } from './firebase';
+import { LevelBadge, LevelProgress } from './components/LevelBadge';
+import { indexToCefr } from './pedagogy/cefr';
+import { formatDue, selectReviewQueue, upcomingReviews } from './pedagogy/srs';
+import { localDay } from './pedagogy/learner';
+import type {
+  CefrLevel,
+  EvaluatedError,
+  LearnerModel,
+  SkillScores,
+  TranscriptMetrics,
+} from './pedagogy/types';
+
+interface SessionRow {
   id: string;
   day: string;
-  score: number | null;
-  metrics?: { grammar: number; vocabulary: number; fluency: number } | null;
-  analysis?: { primary_mistake: string; corrected_response: string; encouraging_feedback: string } | null;
-  feedback: string | null;
   createdAt: number;
-  messages: { role: string; content: string; createdAt: number }[];
+  durationSeconds?: number;
+  proficiencyIndex: number | null;
+  cefr?: CefrLevel | null;
+  skills?: SkillScores | null;
+  metrics?: TranscriptMetrics | null;
+  errors?: EvaluatedError[] | null;
+  strengths?: string[] | null;
+  feedback: string | null;
+  nextFocus?: string | null;
+  topic?: string | null;
 }
 
-function SessionCard({ session, index }: { session: Session; index: number }) {
-  const [expanded, setExpanded] = useState(false);
-
-  return (
-    <div className="bg-white rounded-[24px] border border-slate-100 shadow-sm overflow-hidden transition-all hover:shadow-md cursor-pointer" onClick={() => setExpanded(!expanded)}>
-      {/* Session Header */}
-      <div className="p-4 bg-white flex flex-col gap-3">
-         <div className="flex flex-row items-center justify-between">
-           <div className="flex items-center gap-3">
-             <div className="size-8 bg-indigo-50 rounded-xl flex items-center justify-center">
-               <span className="font-bold text-indigo-600 text-sm">#{index + 1}</span>
-             </div>
-             <span className="text-xs font-bold text-slate-400">{format(new Date(session.createdAt), 'h:mm a')}</span>
-           </div>
-           
-           {session.score !== null ? (
-             session.score === -1 ? (
-                <div className="flex items-center gap-1.5 bg-slate-50 px-3 py-1.5 rounded-full border border-slate-200">
-                  <span className="font-bold text-slate-500 text-xs text-center leading-tight">Not<br/>Evaluated</span>
-                </div>
-             ) : (
-               <div className="flex items-center gap-1.5 bg-slate-50 px-3 py-1.5 rounded-full border border-slate-100">
-                 <Trophy className={cn("size-4", session.score >= 80 ? "text-emerald-500" : session.score >= 60 ? "text-yellow-500" : "text-red-500")} />
-                 <span className="font-bold text-slate-700">{session.score}%</span>
-               </div>
-             )
-           ) : (
-             <span className="text-[10px] font-bold text-slate-400 animate-pulse bg-slate-100 px-2 py-1 rounded-full uppercase tracking-wider">Evaluating...</span>
-           )}
-         </div>
-
-         {/* AI Feedback (Always Visible) */}
-         {session.feedback && (
-           <div className="bg-indigo-50/40 p-3 rounded-2xl border border-indigo-50/50">
-             <p className="text-[10px] font-bold text-indigo-400 uppercase tracking-widest mb-1.5 flex items-center gap-1">
-               <Brain size={12}/> Feedback
-             </p>
-             <p className="text-sm font-medium text-slate-700 leading-snug">{session.feedback}</p>
-           </div>
-         )}
-      </div>
-
-      {expanded && (
-        <div className="border-t border-slate-100 bg-slate-50/30" onClick={(e) => e.stopPropagation()}>
-          {/* Analysis Details */}
-          {session.analysis?.primary_mistake && (
-             <div className="p-4 bg-white border-b border-slate-100">
-                <div className="bg-red-50/50 p-3 rounded-xl border border-red-100/50 mb-2">
-                  <span className="text-[10px] font-bold text-red-500 uppercase tracking-wider flex items-center gap-1 mb-1">Mistake</span>
-                  <p className="text-xs text-slate-600 font-medium line-through decoration-red-200">{session.analysis.primary_mistake}</p>
-                </div>
-                <div className="bg-emerald-50/50 p-3 rounded-xl border border-emerald-100/50">
-                  <span className="text-[10px] font-bold text-emerald-600 uppercase tracking-wider flex items-center gap-1 mb-1">Better</span>
-                  <p className="text-xs font-bold text-slate-800">{session.analysis.corrected_response}</p>
-                </div>
-             </div>
-          )}
-
-          {/* Metrics Breakdown */}
-          {session.metrics && (
-            <div className="p-4 border-b border-slate-100 bg-white grid grid-cols-3 gap-2">
-               <div className="bg-slate-50 flex flex-col items-center justify-center p-3 rounded-2xl">
-                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">Grammar</p>
-                  <p className={cn("font-bold text-lg leading-none", session.metrics.grammar >= 80 ? "text-emerald-500" : "text-amber-500")}>{session.metrics.grammar}</p>
-               </div>
-               <div className="bg-slate-50 flex flex-col items-center justify-center p-3 rounded-2xl">
-                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">Vocab</p>
-                  <p className={cn("font-bold text-lg leading-none", session.metrics.vocabulary >= 80 ? "text-emerald-500" : "text-amber-500")}>{session.metrics.vocabulary}</p>
-               </div>
-               <div className="bg-slate-50 flex flex-col items-center justify-center p-3 rounded-2xl">
-                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">Fluency</p>
-                  <p className={cn("font-bold text-lg leading-none", session.metrics.fluency >= 80 ? "text-emerald-500" : "text-amber-500")}>{session.metrics.fluency}</p>
-               </div>
-            </div>
-          )}
-
-          {/* Chat Transcript */}
-          <div className="p-4 space-y-4 pb-8">
-            {session.messages.length === 0 && (
-              <p className="text-sm text-center text-slate-400 italic my-6">No words transcribed.</p>
-            )}
-            {session.messages.map((msg, j) => (
-              <div key={j} className={cn("flex flex-col max-w-[90%]", msg.role === 'user' ? "items-end ml-auto" : "items-start mr-auto")}>
-                 <span className="text-[10px] font-bold text-slate-400 mb-1 ml-1 uppercase tracking-wider">{msg.role === 'user' ? 'You' : 'Mohi'}</span>
-                 <div className={cn(
-                   "px-4 py-3 rounded-3xl text-sm leading-relaxed",
-                   msg.role === 'user' 
-                    ? "bg-indigo-600 text-white rounded-tr-sm shadow-sm" 
-                    : "bg-white border border-slate-200 text-slate-700 rounded-tl-sm shadow-sm"
-                 )}>
-                   {msg.content}
-                 </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-    </div>
-  );
+interface Message {
+  role: string;
+  content: string;
 }
 
-export function History() {
-  const [sessions, setSessions] = useState<Session[]>([]);
-  const [selectedDay, setSelectedDay] = useState<string>('');
+export function History({ learner }: { learner: LearnerModel | null }) {
+  const [sessions, setSessions] = useState<SessionRow[]>([]);
+  const [selectedDay, setSelectedDay] = useState<string>(() => localDay());
   const [currentMonthDate, setCurrentMonthDate] = useState(new Date());
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (!auth.currentUser) return;
-    
-    const q = query(
-      collection(db, 'sessions'),
-      where('userId', '==', auth.currentUser.uid)
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+
+    // Deliberately no orderBy here: combining it with the userId filter would
+    // require a composite index that does not exist yet, and the query would
+    // fail outright until someone deployed one. Sessions are sorted below.
+    const q = query(collection(db, 'sessions'), where('userId', '==', uid));
+
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        // Messages are NOT fetched here. The previous version issued one
+        // getDocs per session on every snapshot, so a learner with 200
+        // sessions triggered 201 reads — and then another 201 each time a
+        // session document changed, including the write that saved its own
+        // score. Transcripts now load only when a card is opened.
+        const rows = snapshot.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            day: data.day,
+            createdAt: data.createdAt?.toMillis?.() ?? Date.now(),
+            durationSeconds: data.durationSeconds,
+            proficiencyIndex:
+              typeof data.proficiencyIndex === 'number' ? data.proficiencyIndex : null,
+            cefr: data.cefr ?? null,
+            skills: data.skills ?? null,
+            metrics: data.metrics ?? null,
+            errors: data.errors ?? null,
+            strengths: data.strengths ?? null,
+            feedback: data.feedback ?? null,
+            nextFocus: data.nextFocus ?? null,
+            topic: data.topic ?? null,
+          } as SessionRow;
+        });
+
+        rows.sort((a, b) => b.createdAt - a.createdAt);
+        setSessions(rows);
+        setLoading(false);
+      },
+      (err) => {
+        console.error('Could not load sessions', err);
+        setLoading(false);
+      },
     );
 
-    const unsubscribe = onSnapshot(q, async (snapshot) => {
-      try {
-        const sessionPromises = snapshot.docs.map(async (d) => {
-           const sessionData = d.data();
-           
-           // Fetch messages
-           const messagesQ = query(collection(db, 'sessions', d.id, 'messages'), orderBy('createdAt', 'asc'));
-           const messagesSnap = await getDocs(messagesQ);
-           const messages = messagesSnap.docs.map(md => md.data() as any);
-           
-           return {
-             id: d.id,
-             day: sessionData.day,
-             score: sessionData.score,
-             metrics: sessionData.metrics,
-             analysis: sessionData.analysis,
-             feedback: sessionData.feedback,
-             createdAt: sessionData.createdAt?.toMillis() || Date.now(),
-             messages: messages.map(m => ({...m, createdAt: m.createdAt?.toMillis() || Date.now()}))
-           } as Session;
-        });
-        
-        let sessionsData = await Promise.all(sessionPromises);
-        sessionsData.sort((a, b) => b.createdAt - a.createdAt);
-        setSessions(sessionsData);
-        if (sessionsData.length > 0 && !selectedDay) {
-          const firstDay = sessionsData[0].day;
-          setSelectedDay(firstDay);
-          setCurrentMonthDate(parseISO(firstDay));
-        }
-        setLoading(false);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, 'sessions');
-      }
-    }, (err) => {
-      handleFirestoreError(err, OperationType.LIST, 'sessions');
-    });
-
-    return () => unsubscribe();
+    return unsubscribe;
   }, []);
 
-  const handlePrevMonth = () => setCurrentMonthDate(subMonths(currentMonthDate, 1));
-  const handleNextMonth = () => setCurrentMonthDate(addMonths(currentMonthDate, 1));
+  const handlePrevMonth = () => setCurrentMonthDate((d) => subMonths(d, 1));
+  const handleNextMonth = () => setCurrentMonthDate((d) => addMonths(d, 1));
 
-  // Calendar logic
   const monthStart = startOfMonth(currentMonthDate);
-  const monthEnd = endOfMonth(monthStart);
-  const startDate = startOfWeek(monthStart);
-  const endDate = endOfWeek(monthEnd);
-
   const calendarDays = eachDayOfInterval({
-      start: startDate,
-      end: endDate
+    start: startOfWeek(monthStart),
+    end: endOfWeek(endOfMonth(monthStart)),
   });
 
-  const getDayAvg = (dateStr: string) => {
-     const daySessions = sessions.filter(s => s.day === dateStr);
-     if (daySessions.length === 0) return null;
-     const scored = daySessions.filter(s => s.score !== null && s.score !== -1);
-     if (scored.length === 0) return null;
-     return Math.round(scored.reduce((acc, s) => acc + (s.score || 0), 0) / scored.length);
-  };
+  const scoredSessions = useMemo(
+    () => sessions.filter((s) => s.proficiencyIndex !== null && s.proficiencyIndex >= 0),
+    [sessions],
+  );
 
-  const getMonthAvg = () => {
-     const monthSessions = sessions.filter(s => isSameMonth(parseISO(s.day), currentMonthDate));
-     if (monthSessions.length === 0) return 0;
-     const scored = monthSessions.filter(s => s.score !== null && s.score !== -1);
-     if (scored.length === 0) return 0;
-     return Math.round(scored.reduce((acc, s) => acc + (s.score || 0), 0) / scored.length);
-  };
+  const chartData = useMemo(
+    () =>
+      [...scoredSessions]
+        .sort((a, b) => a.createdAt - b.createdAt)
+        .slice(-30)
+        .map((s, i) => ({
+          n: i + 1,
+          score: s.proficiencyIndex ?? 0,
+          date: format(new Date(s.createdAt), 'MMM d'),
+        })),
+    [scoredSessions],
+  );
 
-  const selectedSessions = sessions.filter(s => s.day === selectedDay);
+  const dayIndex = useMemo(() => {
+    const map = new Map<string, { count: number; avg: number | null }>();
+    for (const s of sessions) {
+      const entry = map.get(s.day) ?? { count: 0, avg: null };
+      entry.count += 1;
+      map.set(s.day, entry);
+    }
+    for (const [day, entry] of map) {
+      const scored = scoredSessions.filter((s) => s.day === day);
+      entry.avg =
+        scored.length > 0
+          ? Math.round(
+              scored.reduce((acc, s) => acc + (s.proficiencyIndex ?? 0), 0) / scored.length,
+            )
+          : null;
+      map.set(day, entry);
+    }
+    return map;
+  }, [sessions, scoredSessions]);
 
-  if (loading) return <div className="p-8 text-center flex-1 flex items-center justify-center"><p className="text-xl font-bold text-slate-400 animate-pulse">Loading history...</p></div>;
+  const selectedSessions = sessions.filter((s) => s.day === selectedDay);
+
+  const reviewNow = useMemo(
+    () => (learner ? selectReviewQueue(learner.errorLedger, Date.now(), 8) : []),
+    [learner],
+  );
+  const reviewLater = useMemo(
+    () => (learner ? upcomingReviews(learner.errorLedger, Date.now(), 5) : []),
+    [learner],
+  );
+
+  if (loading) {
+    return (
+      <div className="flex-1 flex items-center justify-center">
+        <Loader2 className="size-8 text-indigo-400 animate-spin" />
+      </div>
+    );
+  }
 
   return (
-    <div className="flex flex-col h-[calc(100vh-100px)] bg-slate-50 overflow-y-auto w-full max-w-5xl mx-auto rounded-[40px] shadow-sm border border-slate-200">
-      <header className="p-6 md:p-8 bg-white border-b border-slate-100 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 sticky top-0 z-10 rounded-t-[40px]">
-        <div className="flex items-center gap-3">
-           <div className="p-3 bg-indigo-50 rounded-2xl">
-             <CalendarIcon className="text-indigo-600 size-6" />
-           </div>
-           <div>
-             <h2 className="text-2xl font-bold text-slate-800 fredoka leading-tight">Progress Calendar</h2>
-             <p className="text-sm font-medium text-slate-500">Track your daily English scores</p>
-           </div>
+    <div className="flex flex-col flex-1 min-h-0 bg-slate-50 overflow-y-auto w-full max-w-5xl mx-auto rounded-[40px] shadow-sm border border-slate-200">
+      {/* Level + streak header */}
+      <header className="p-6 md:p-8 bg-white border-b border-slate-100 sticky top-0 z-10 rounded-t-[40px] space-y-5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="p-3 bg-indigo-50 rounded-2xl">
+              <CalendarIcon className="text-indigo-600 size-6" />
+            </div>
+            <div>
+              <h2 className="text-2xl font-bold text-slate-800 fredoka leading-tight">
+                Your progress
+              </h2>
+              <p className="text-sm font-medium text-slate-500">
+                {sessions.length} conversation{sessions.length === 1 ? '' : 's'} so far
+              </p>
+            </div>
+          </div>
+
+          {learner && (
+            <div className="flex items-center gap-3 flex-wrap">
+              {learner.streak.current > 0 && (
+                <div className="flex items-center gap-1.5 bg-orange-50 border border-orange-100 text-orange-700 px-3 py-2 rounded-full font-bold text-sm">
+                  <Flame size={16} />
+                  {learner.streak.current} day streak
+                </div>
+              )}
+              <LevelBadge level={learner.cefr} index={learner.proficiencyIndex} />
+            </div>
+          )}
         </div>
 
-        <div className="flex items-center gap-6 bg-slate-50 p-2 rounded-2xl border border-slate-100">
-           <div className="px-4 border-r border-slate-200">
-               <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1">Month Avg</p>
-               <p className="text-xl font-bold text-indigo-600">{getMonthAvg()}%</p>
-           </div>
-           <div className="flex items-center gap-2 pr-2">
-             <button onClick={handlePrevMonth} className="p-2 hover:bg-slate-200 rounded-xl transition text-slate-600"><ChevronLeft size={20}/></button>
-             <span className="font-bold text-slate-800 w-32 text-center">{format(currentMonthDate, 'MMMM yyyy')}</span>
-             <button onClick={handleNextMonth} className="p-2 hover:bg-slate-200 rounded-xl transition text-slate-600"><ChevronRight size={20}/></button>
-           </div>
-        </div>
+        {learner && (
+          <div className="max-w-md">
+            <LevelProgress index={learner.proficiencyIndex} />
+          </div>
+        )}
       </header>
 
-      <div className="flex-1 p-6 md:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8">
-        
-        {/* Calendar Grid */}
-        <div className="lg:col-span-7 xl:col-span-6 space-y-4">
-           <div className="grid grid-cols-7 gap-2 text-center mb-2">
-             {['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map(day => (
-                <div key={day} className="text-xs font-bold text-slate-400 uppercase tracking-widest">{day}</div>
-             ))}
-           </div>
-           <div className="grid grid-cols-7 gap-2">
-             {calendarDays.map((day, idx) => {
-               const dateStr = format(day, 'yyyy-MM-dd');
-               const isSelected = selectedDay === dateStr;
-               const isCurMonth = isSameMonth(day, currentMonthDate);
-               const isToday = isSameDay(day, new Date());
-               const avg = getDayAvg(dateStr);
-               const hasSessions = sessions.some(s => s.day === dateStr);
+      <div className="p-6 md:p-8 space-y-6">
+        {/* Progress over time */}
+        {chartData.length >= 2 && (
+          <section className="bg-white rounded-[32px] border border-slate-100 p-5 md:p-6">
+            <h3 className="text-sm font-bold text-slate-700 mb-4">Level over your last sessions</h3>
+            <div className="h-48">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={chartData} margin={{ top: 5, right: 8, left: -24, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#f1f5f9" vertical={false} />
+                  <XAxis
+                    dataKey="date"
+                    tick={{ fontSize: 11, fill: '#94a3b8' }}
+                    axisLine={false}
+                    tickLine={false}
+                    minTickGap={24}
+                  />
+                  <YAxis
+                    domain={[0, 100]}
+                    tick={{ fontSize: 11, fill: '#94a3b8' }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={{
+                      borderRadius: 16,
+                      border: '1px solid #e2e8f0',
+                      fontSize: 12,
+                      fontWeight: 600,
+                    }}
+                    formatter={(value: number) => [`${value} (${indexToCefr(value)})`, 'Level']}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="score"
+                    stroke="#6366f1"
+                    strokeWidth={2.5}
+                    dot={{ r: 3, fill: '#6366f1' }}
+                    activeDot={{ r: 5 }}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          </section>
+        )}
 
-               return (
-                 <button 
-                   key={idx}
-                   onClick={() => setSelectedDay(dateStr)}
-                   className={cn(
-                     "aspect-square rounded-2xl flex flex-col items-center justify-center p-1 relative transition-all border-2",
-                     !isCurMonth ? "opacity-30 pointer-events-none border-transparent" : "hover:border-indigo-200 hover:shadow-md cursor-pointer",
-                     isSelected ? "border-indigo-600 bg-indigo-50 shadow-sm" : "border-transparent bg-white shadow-sm",
-                     isToday && !isSelected && "border-slate-300"
-                   )}
-                 >
-                   <span className={cn(
-                     "text-sm font-bold", 
-                     isSelected ? "text-indigo-900" : "text-slate-700",
-                   )}>
-                     {format(day, 'd')}
-                   </span>
-                   
-                   {hasSessions && (
-                     <div className="mt-1">
-                        {avg !== null ? (
-                          <div className={cn(
-                            "px-2 py-0.5 rounded-full text-xs font-bold",
-                            avg >= 80 ? "bg-emerald-100 text-emerald-700" : 
-                            avg >= 60 ? "bg-yellow-100 text-yellow-700" : 
-                            "bg-red-100 text-red-700"
-                          )}>
-                             {avg}%
-                          </div>
-                        ) : (
-                          <div className="size-2 bg-slate-300 rounded-full mt-1.5 animate-pulse"></div>
-                        )}
-                     </div>
-                   )}
-                 </button>
-               )
-             })}
-           </div>
-        </div>
+        {/* The review queue: the single clearest signal that the tutor
+            remembers this learner between conversations. */}
+        {learner && (reviewNow.length > 0 || reviewLater.length > 0) && (
+          <section className="bg-white rounded-[32px] border border-slate-100 p-5 md:p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <Sparkles size={16} className="text-indigo-500" />
+              <h3 className="text-sm font-bold text-slate-700">What Mohi is working on with you</h3>
+            </div>
 
-        {/* Selected Day Details */}
-        <div className="lg:col-span-5 xl:col-span-6 bg-white rounded-[32px] border border-slate-100 shadow-sm overflow-hidden flex flex-col h-[600px]">
-           {selectedDay ? (
-             <>
-               <div className="p-6 border-b border-slate-100 bg-slate-50 flex items-center justify-between shrink-0">
-                  <h3 className="font-bold text-slate-800 text-lg">{format(parseISO(selectedDay), 'EEEE, MMMM d')}</h3>
-                  <div className="bg-indigo-100 text-indigo-700 px-3 py-1 rounded-full text-sm font-bold">
-                    {selectedSessions.length} Session{selectedSessions.length !== 1 && 's'}
-                  </div>
-               </div>
-
-               <div className="flex-1 overflow-y-auto p-6 space-y-6">
-                 {selectedSessions.length === 0 ? (
-                    <div className="h-full flex flex-col items-center justify-center text-slate-400 space-y-4">
-                      <MessageSquare className="size-12 opacity-20" />
-                      <p className="font-medium">No conversations on this day.</p>
+            {reviewNow.length > 0 && (
+              <div className="space-y-2">
+                <p className="text-[10px] font-bold text-indigo-500 uppercase tracking-widest">
+                  Coming up in your next conversation
+                </p>
+                {reviewNow.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-2xl border border-indigo-100 bg-indigo-50/40 p-3 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-sm font-bold text-slate-700">{item.label}</span>
+                      <StrengthPips strength={item.strength} />
                     </div>
-                 ) : (
-                    selectedSessions.map((session, i) => (
-                      <SessionCard key={session.id} session={session} index={i} />
-                    ))
-                 )}
-               </div>
-             </>
-           ) : (
-             <div className="flex-1 flex items-center justify-center text-slate-400">
-               <p className="font-medium bg-slate-50 px-6 py-3 rounded-full">Select a day to view history</p>
-             </div>
-           )}
+                    <div className="flex items-center gap-2 text-sm flex-wrap">
+                      <span className="text-slate-400 line-through decoration-red-200">
+                        {item.learnerSaid}
+                      </span>
+                      <ArrowRight size={13} className="text-slate-300 shrink-0" />
+                      <span className="font-bold text-emerald-700">{item.correctForm}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {reviewLater.length > 0 && (
+              <div className="space-y-2">
+                <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+                  Scheduled for later
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {reviewLater.map((item) => (
+                    <span
+                      key={item.id}
+                      className="text-xs font-medium text-slate-500 bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-full"
+                    >
+                      {item.label} · {formatDue(item.dueAt, Date.now())}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {learner.errorLedger.filter((i) => i.status === 'mastered').length > 0 && (
+              <p className="text-xs font-medium text-emerald-600">
+                ✓ {learner.errorLedger.filter((i) => i.status === 'mastered').length} thing
+                {learner.errorLedger.filter((i) => i.status === 'mastered').length === 1
+                  ? ''
+                  : 's'}{' '}
+                mastered so far
+              </p>
+            )}
+          </section>
+        )}
+
+        {/* Calendar + day detail */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <section className="lg:col-span-6 bg-white rounded-[32px] border border-slate-100 p-5 md:p-6">
+            <div className="flex items-center justify-between mb-4">
+              <span className="font-bold text-slate-800">
+                {format(currentMonthDate, 'MMMM yyyy')}
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={handlePrevMonth}
+                  className="p-2 hover:bg-slate-100 rounded-xl transition text-slate-600"
+                  aria-label="Previous month"
+                >
+                  <ChevronLeft size={18} />
+                </button>
+                <button
+                  onClick={handleNextMonth}
+                  className="p-2 hover:bg-slate-100 rounded-xl transition text-slate-600"
+                  aria-label="Next month"
+                >
+                  <ChevronRight size={18} />
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-7 gap-1.5 text-center mb-2">
+              {['S', 'M', 'T', 'W', 'T', 'F', 'S'].map((d, i) => (
+                <div
+                  key={i}
+                  className="text-[10px] font-bold text-slate-400 uppercase tracking-widest"
+                >
+                  {d}
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-7 gap-1.5">
+              {calendarDays.map((day, idx) => {
+                const dateStr = format(day, 'yyyy-MM-dd');
+                const isSelected = selectedDay === dateStr;
+                const isCurMonth = isSameMonth(day, currentMonthDate);
+                const isToday = isSameDay(day, new Date());
+                const entry = dayIndex.get(dateStr);
+
+                return (
+                  <button
+                    key={idx}
+                    onClick={() => setSelectedDay(dateStr)}
+                    disabled={!isCurMonth}
+                    className={cn(
+                      'aspect-square rounded-2xl flex flex-col items-center justify-center gap-0.5 relative transition-all border-2',
+                      !isCurMonth
+                        ? 'opacity-25 border-transparent'
+                        : 'hover:border-indigo-200 cursor-pointer',
+                      isSelected
+                        ? 'border-indigo-600 bg-indigo-50'
+                        : 'border-transparent bg-slate-50',
+                      isToday && !isSelected && 'border-slate-300',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'text-xs font-bold',
+                        isSelected ? 'text-indigo-900' : 'text-slate-600',
+                      )}
+                    >
+                      {format(day, 'd')}
+                    </span>
+                    {entry && (
+                      <span
+                        className={cn(
+                          'text-[9px] font-bold px-1.5 py-0.5 rounded-full',
+                          entry.avg === null
+                            ? 'bg-slate-200 text-slate-500'
+                            : 'bg-indigo-100 text-indigo-700',
+                        )}
+                      >
+                        {entry.avg === null ? '·' : indexToCefr(entry.avg)}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <section className="lg:col-span-6 bg-white rounded-[32px] border border-slate-100 overflow-hidden flex flex-col max-h-[600px]">
+            <div className="p-5 border-b border-slate-100 bg-slate-50 flex items-center justify-between shrink-0">
+              <h3 className="font-bold text-slate-800">
+                {format(parseISO(selectedDay), 'EEEE, MMMM d')}
+              </h3>
+              <span className="bg-indigo-100 text-indigo-700 px-3 py-1 rounded-full text-xs font-bold">
+                {selectedSessions.length} session{selectedSessions.length === 1 ? '' : 's'}
+              </span>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {selectedSessions.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-slate-400 gap-3 py-10">
+                  <MessageSquare className="size-10 opacity-20" />
+                  <p className="font-medium text-sm">No conversations on this day.</p>
+                </div>
+              ) : (
+                selectedSessions.map((session, i) => (
+                  <SessionCard key={session.id} session={session} index={i} />
+                ))
+              )}
+            </div>
+          </section>
         </div>
       </div>
+    </div>
+  );
+}
+
+function StrengthPips({ strength }: { strength: number }) {
+  return (
+    <span className="flex gap-0.5" title={`Strength ${strength}/5`}>
+      {Array.from({ length: 5 }, (_, i) => (
+        <span
+          key={i}
+          className={cn(
+            'size-1.5 rounded-full',
+            i < strength ? 'bg-emerald-500' : 'bg-slate-200',
+          )}
+        />
+      ))}
+    </span>
+  );
+}
+
+function SessionCard({ session, index }: { session: SessionRow; index: number }) {
+  const [expanded, setExpanded] = useState(false);
+  const [messages, setMessages] = useState<Message[] | null>(null);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+
+  // Transcripts load on demand — this is what removes the N+1 read pattern.
+  const loadMessages = useCallback(async () => {
+    if (messages !== null || loadingMessages) return;
+    setLoadingMessages(true);
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'sessions', session.id, 'messages'), orderBy('createdAt', 'asc')),
+      );
+      setMessages(snap.docs.map((d) => d.data() as Message));
+    } catch (err) {
+      console.error('Could not load transcript', err);
+      setMessages([]);
+    } finally {
+      setLoadingMessages(false);
+    }
+  }, [messages, loadingMessages, session.id]);
+
+  const toggle = () => {
+    const next = !expanded;
+    setExpanded(next);
+    if (next) void loadMessages();
+  };
+
+  const notGradeable = session.proficiencyIndex !== null && session.proficiencyIndex < 0;
+  const pending = session.proficiencyIndex === null;
+
+  return (
+    <div className="rounded-3xl border border-slate-100 overflow-hidden bg-white">
+      <button
+        onClick={toggle}
+        className="w-full text-left p-4 hover:bg-slate-50/50 transition-colors space-y-2.5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span className="size-7 bg-indigo-50 rounded-xl flex items-center justify-center font-bold text-indigo-600 text-xs">
+              {index + 1}
+            </span>
+            <span className="text-xs font-bold text-slate-400">
+              {format(new Date(session.createdAt), 'h:mm a')}
+            </span>
+            {session.durationSeconds ? (
+              <span className="text-xs font-medium text-slate-400">
+                · {Math.round(session.durationSeconds / 60)} min
+              </span>
+            ) : null}
+          </div>
+
+          {pending ? (
+            <span className="text-[10px] font-bold text-slate-400 animate-pulse bg-slate-100 px-2 py-1 rounded-full uppercase tracking-wider">
+              Scoring…
+            </span>
+          ) : notGradeable ? (
+            <span className="text-[10px] font-bold text-slate-500 bg-slate-100 px-2.5 py-1 rounded-full uppercase tracking-wider">
+              Too short to score
+            </span>
+          ) : (
+            <LevelBadge
+              level={session.cefr ?? indexToCefr(session.proficiencyIndex ?? 0)}
+              size="sm"
+              showName={false}
+              index={session.proficiencyIndex ?? undefined}
+            />
+          )}
+        </div>
+
+        {session.topic && (
+          <p className="text-xs font-medium text-slate-400">Talked about: {session.topic}</p>
+        )}
+
+        {session.feedback && (
+          <p className="text-sm font-medium text-slate-700 leading-snug bg-indigo-50/40 p-3 rounded-2xl">
+            {session.feedback}
+          </p>
+        )}
+      </button>
+
+      {expanded && (
+        <div className="border-t border-slate-100 bg-slate-50/40">
+          {session.skills && (
+            <div className="p-4 grid grid-cols-5 gap-1.5 border-b border-slate-100">
+              {(
+                [
+                  ['Gram', session.skills.grammar],
+                  ['Vocab', session.skills.vocabulary],
+                  ['Flu', session.skills.fluency],
+                  ['Pron', session.skills.pronunciation],
+                  ['Flow', session.skills.discourse],
+                ] as const
+              ).map(([label, value]) => (
+                <div key={label} className="bg-white rounded-xl p-2 text-center">
+                  <p className="text-[9px] font-bold text-slate-400 uppercase">{label}</p>
+                  <p className="font-bold text-sm text-slate-700 tabular-nums">
+                    {Math.round(value)}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {session.errors && session.errors.length > 0 && (
+            <div className="p-4 space-y-2 border-b border-slate-100">
+              <p className="text-[10px] font-bold text-indigo-500 uppercase tracking-widest">
+                Corrections
+              </p>
+              {session.errors.map((err, i) => (
+                <div key={i} className="flex items-center gap-2 text-xs flex-wrap">
+                  <span className="text-slate-400 line-through decoration-red-200">
+                    {err.learnerSaid}
+                  </span>
+                  <ArrowRight size={12} className="text-slate-300 shrink-0" />
+                  <span className="font-bold text-emerald-700">{err.correctForm}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {session.nextFocus && (
+            <div className="p-4 border-b border-slate-100 flex gap-2 items-start">
+              <Target size={14} className="text-indigo-500 shrink-0 mt-0.5" />
+              <p className="text-xs font-medium text-slate-600">{session.nextFocus}</p>
+            </div>
+          )}
+
+          <div className="p-4 space-y-3">
+            <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+              Transcript
+            </p>
+            {loadingMessages ? (
+              <div className="flex justify-center py-4">
+                <Loader2 className="size-5 text-slate-300 animate-spin" />
+              </div>
+            ) : messages && messages.length > 0 ? (
+              messages.map((msg, j) => (
+                <div
+                  key={j}
+                  className={cn(
+                    'flex flex-col max-w-[90%]',
+                    msg.role === 'user' ? 'items-end ml-auto' : 'items-start mr-auto',
+                  )}
+                >
+                  <span className="text-[9px] font-bold text-slate-400 mb-1 mx-1 uppercase tracking-wider">
+                    {msg.role === 'user' ? 'You' : 'Mohi'}
+                  </span>
+                  <div
+                    className={cn(
+                      'px-3.5 py-2 rounded-2xl text-xs leading-relaxed',
+                      msg.role === 'user'
+                        ? 'bg-indigo-600 text-white rounded-tr-sm'
+                        : 'bg-white border border-slate-200 text-slate-700 rounded-tl-sm',
+                    )}
+                  >
+                    {msg.content}
+                  </div>
+                </div>
+              ))
+            ) : (
+              <p className="text-xs text-center text-slate-400 italic py-3">
+                No transcript recorded.
+              </p>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
