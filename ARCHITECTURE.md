@@ -28,7 +28,9 @@ them only in a PR description.
   │  Live API → outputTranscription (what Mohi said)          │
   │  Live API → toolCall            (Mohi's silent notes)     │
   └──────────────────────────────────────────────────────────┘
-       │  3. on end: POST /api/evaluate
+       │  3. on end, BOTH fired in parallel:
+       │       POST /api/evaluate/quick  → ~2s  → scorecard shown, wait ends
+       │       POST /api/evaluate        → ~5s  → background, learner never waits
        ▼
   learner model updated → users/{uid}/state/learner
 ```
@@ -104,6 +106,32 @@ against a rate-based rubric (errors per 100 words), so **session length does not
 affect the score** — the previous absolute-deduction rubric meant a learner who
 practised for twenty minutes scored far below one who practised for three, at
 identical ability.
+
+### 5. Evaluation is split by urgency, and thinking budgets are explicit
+
+Two calls, fired in parallel when a conversation ends:
+
+| | schema | thinking | latency | blocks the learner? |
+|---|---|---|---|---|
+| `/api/evaluate/quick` | tiny (level, feedback, one strength) | `0` | ~2s | **yes — this is the whole wait** |
+| `/api/evaluate` | full (errors, review outcomes, vocab) | `1024` | ~5s | no — background |
+
+The quick result shows the scorecard and writes the headline to the session
+document. The deep result drives the error ledger and review scheduling, fills
+the card in underneath if the learner is still reading, and is simply missed
+(with the level and streak still saved) if they close it first.
+
+**Never remove the `thinkingConfig` from either call.** These models default to
+*unbounded* reasoning: measured on a real 12-minute transcript, the full
+evaluation took **217.5 seconds** that way versus 5.0s capped and 3.7s off,
+with no measurable quality difference — same errors found, same CEFR band. That
+made the app unusable in production (see `docs/AUDIT_LEDGER.md` F-011). Four
+assertions in `scripts/verify-pedagogy.ts` ("Evaluation latency guards") pin
+this; they go red if either budget is unset or the quick schema grows.
+
+Note that latency itself is not gated — it needs a live API call. Measure it by
+hand against a *production-sized* transcript after any change to these prompts
+or schemas; a short test payload will not reveal this class of problem.
 
 ## Correction policy
 

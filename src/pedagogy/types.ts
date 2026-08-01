@@ -150,6 +150,25 @@ export interface TranscriptMetrics {
 }
 
 /** What the LLM evaluator returns. Deliberately excludes anything computable in code. */
+/**
+ * The fast, learner-facing half of the evaluation.
+ *
+ * Deliberately tiny. This is everything needed to show a scorecard the moment
+ * a conversation ends — a level, a sentence of feedback, one thing they did
+ * well — and nothing else. The expensive longitudinal analysis (every error,
+ * review outcomes, vocabulary, next focus) is a separate call that runs in
+ * the background and does not make the learner wait.
+ */
+export interface QuickEvaluationResult {
+  /** -1 means "not gradeable" (no/insufficient English). */
+  proficiencyIndex: number;
+  cefr: CefrLevel | null;
+  encouragingFeedback: string;
+  /** A single specific thing they did well. */
+  headlineStrength: string;
+  notGradeableReason?: string;
+}
+
 export interface EvaluationResult {
   /** -1 means "not gradeable" (no/insufficient English). */
   proficiencyIndex: number;

@@ -6,9 +6,14 @@ import { GoogleGenAI, Modality } from "@google/genai";
 
 import { initAuth, rateLimit, requireAuth, type AuthedRequest } from "./server/auth";
 import {
+  DEEP_THINKING_BUDGET,
   EVALUATION_SCHEMA,
+  QUICK_EVALUATION_SCHEMA,
+  QUICK_THINKING_BUDGET,
   buildEvaluationPrompt,
+  buildQuickEvaluationPrompt,
   normalizeEvaluation,
+  normalizeQuickEvaluation,
 } from "./src/pedagogy/evaluation";
 import { computeMetrics, isGradeable, toTurns } from "./src/pedagogy/metrics";
 import { TUTOR_TOOLS } from "./src/pedagogy/tools";
@@ -150,7 +155,89 @@ async function startServer() {
     },
   );
 
-  /** Score a finished session. */
+  /**
+   * Fast scorecard. This is the ONLY evaluation call the learner waits on, so
+   * it is kept deliberately minimal: a small schema, a short prompt, and no
+   * reasoning budget. Everything expensive lives in /api/evaluate, which the
+   * client fires in parallel and never blocks the UI on.
+   */
+  app.post(
+    "/api/evaluate/quick",
+    requireAuth(),
+    rateLimit("evaluate"),
+    async (req: AuthedRequest, res) => {
+      if (!API_KEY) {
+        res.status(503).json({ error: "not_configured" });
+        return;
+      }
+
+      const { turns, priorLevel, priorProficiencyIndex } = req.body ?? {};
+      if (!Array.isArray(turns)) {
+        res.status(400).json({ error: "missing_turns" });
+        return;
+      }
+
+      const normalizedTurns = toTurns(
+        turns
+          .filter((t: unknown): t is { role: string; content: string } =>
+            Boolean(t && typeof (t as { content?: unknown }).content === "string"),
+          )
+          .slice(0, 2000),
+      );
+      const metrics = computeMetrics(normalizedTurns);
+      const priorIndex = Number(priorProficiencyIndex) || 35;
+
+      if (!isGradeable(metrics)) {
+        res.json({
+          evaluation: normalizeQuickEvaluation(
+            { gradeable: false, not_gradeable_reason: "Not enough speech to assess." },
+            priorIndex,
+          ),
+          metrics,
+        });
+        return;
+      }
+
+      const transcript = normalizedTurns
+        .map((t) => `${t.role === "user" ? "LEARNER" : "TUTOR"}: ${t.content}`)
+        .join("\n")
+        .slice(0, MAX_TRANSCRIPT_CHARS);
+
+      try {
+        const response = await ai.models.generateContent({
+          model: EVALUATION_MODEL,
+          config: {
+            temperature: 0,
+            responseMimeType: "application/json",
+            responseSchema: QUICK_EVALUATION_SCHEMA,
+            thinkingConfig: { thinkingBudget: QUICK_THINKING_BUDGET },
+          },
+          contents: buildQuickEvaluationPrompt({
+            transcript,
+            metrics,
+            priorLevel: typeof priorLevel === "string" ? priorLevel : "A2",
+            priorProficiencyIndex: priorIndex,
+          }),
+        });
+
+        res.json({
+          evaluation: normalizeQuickEvaluation(parseJsonLoosely(response.text ?? ""), priorIndex),
+          metrics,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error("[evaluate/quick] failed:", message);
+        res.status(502).json({ error: "evaluation_failed", message });
+      }
+    },
+  );
+
+  /**
+   * Deep analysis: every error, review outcomes, vocabulary, next focus. This
+   * is what keeps improving the learner across future conversations, and it is
+   * the expensive half — so the client fires it in the background and the
+   * learner never waits on it.
+   */
   app.post(
     "/api/evaluate",
     requireAuth(),
@@ -231,6 +318,10 @@ async function startServer() {
             temperature: 0,
             responseMimeType: "application/json",
             responseSchema: EVALUATION_SCHEMA,
+            // Without this cap, measured latency on a real 12-minute
+            // transcript was 217.5s. With it, 5.0s. See the constant's
+            // definition for the full measurements.
+            thinkingConfig: { thinkingBudget: DEEP_THINKING_BUDGET },
           },
           contents: buildEvaluationPrompt({
             transcript,
