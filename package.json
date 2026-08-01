@@ -10,7 +10,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "verify": "tsx scripts/verify-pedagogy.ts",
+    "gate": "npm run typecheck && npm run verify && npm run build"
   },
   "dependencies": {
     "@google/genai": "^1.29.0",

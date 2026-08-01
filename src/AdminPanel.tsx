@@ -41,9 +41,15 @@ export function AdminPanel() {
     const unsubSessions = onSnapshot(query(collection(db, 'sessions'), orderBy('createdAt', 'desc')), (snap) => {
       setSessions(snap.docs.map(doc => {
         const data = doc.data();
-        return { 
-          id: doc.id, 
-          ...data, 
+        return {
+          id: doc.id,
+          ...data,
+          // Sessions written before the rename stored this as `score`. Without
+          // the fallback every historical session counts as unscored and every
+          // long-standing user's average collapses toward zero.
+          proficiencyIndex: typeof data.proficiencyIndex === 'number'
+            ? data.proficiencyIndex
+            : (typeof data.score === 'number' ? data.score : null),
           createdAt: data.createdAt?.toMillis ? data.createdAt.toMillis() : (typeof data.createdAt === 'number' ? data.createdAt : Date.now())
         } as Session;
       }));

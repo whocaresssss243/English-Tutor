@@ -69,6 +69,75 @@ interface Message {
   content: string;
 }
 
+/**
+ * Read a session document written by either schema.
+ *
+ * Sessions saved before this version stored `score` (0-100 or -1), a
+ * `metrics` object of {grammar, vocabulary, fluency}, and a single `analysis`
+ * object holding one mistake. Without this adapter every historical session
+ * would show "Scoring…" forever, because the new code looks for
+ * `proficiencyIndex` and finds nothing.
+ *
+ * Note the `metrics` field name is reused with a different shape between the
+ * two schemas, so it is only read when it looks like the new one.
+ */
+function adaptSession(id: string, data: Record<string, unknown>): SessionRow {
+  const legacyScore = typeof data.score === 'number' ? data.score : null;
+  const proficiencyIndex =
+    typeof data.proficiencyIndex === 'number' ? data.proficiencyIndex : legacyScore;
+
+  const rawMetrics = data.metrics as Record<string, unknown> | undefined;
+  const isNewMetrics =
+    rawMetrics !== undefined &&
+    rawMetrics !== null &&
+    typeof rawMetrics.learnerWordCount === 'number';
+
+  // Legacy metrics were really skill scores under a different name.
+  const legacySkills =
+    !isNewMetrics && rawMetrics && typeof rawMetrics.grammar === 'number'
+      ? {
+          grammar: Number(rawMetrics.grammar) || 0,
+          vocabulary: Number(rawMetrics.vocabulary) || 0,
+          fluency: Number(rawMetrics.fluency) || 0,
+          pronunciation: 0,
+          discourse: 0,
+        }
+      : null;
+
+  const legacyAnalysis = data.analysis as Record<string, unknown> | undefined;
+  const legacyErrors =
+    legacyAnalysis && typeof legacyAnalysis.primary_mistake === 'string' && legacyAnalysis.primary_mistake
+      ? [
+          {
+            type: 'phrasing' as const,
+            label: 'Previous session note',
+            learnerSaid: String(legacyAnalysis.primary_mistake),
+            correctForm: String(legacyAnalysis.corrected_response ?? ''),
+            explanation: '',
+            cefrLevel: 'B1' as const,
+            occurrences: 1,
+          },
+        ]
+      : null;
+
+  return {
+    id,
+    day: String(data.day ?? ''),
+    createdAt:
+      (data.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() ?? Date.now(),
+    durationSeconds: typeof data.durationSeconds === 'number' ? data.durationSeconds : undefined,
+    proficiencyIndex,
+    cefr: (data.cefr as CefrLevel | null) ?? null,
+    skills: (data.skills as SkillScores | null) ?? legacySkills,
+    metrics: isNewMetrics ? (rawMetrics as unknown as TranscriptMetrics) : null,
+    errors: (data.errors as EvaluatedError[] | null) ?? legacyErrors,
+    strengths: (data.strengths as string[] | null) ?? null,
+    feedback: (data.feedback as string | null) ?? null,
+    nextFocus: (data.nextFocus as string | null) ?? null,
+    topic: (data.topic as string | null) ?? null,
+  };
+}
+
 export function History({ learner }: { learner: LearnerModel | null }) {
   const [sessions, setSessions] = useState<SessionRow[]>([]);
   const [selectedDay, setSelectedDay] = useState<string>(() => localDay());
@@ -92,25 +161,7 @@ export function History({ learner }: { learner: LearnerModel | null }) {
         // sessions triggered 201 reads — and then another 201 each time a
         // session document changed, including the write that saved its own
         // score. Transcripts now load only when a card is opened.
-        const rows = snapshot.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            day: data.day,
-            createdAt: data.createdAt?.toMillis?.() ?? Date.now(),
-            durationSeconds: data.durationSeconds,
-            proficiencyIndex:
-              typeof data.proficiencyIndex === 'number' ? data.proficiencyIndex : null,
-            cefr: data.cefr ?? null,
-            skills: data.skills ?? null,
-            metrics: data.metrics ?? null,
-            errors: data.errors ?? null,
-            strengths: data.strengths ?? null,
-            feedback: data.feedback ?? null,
-            nextFocus: data.nextFocus ?? null,
-            topic: data.topic ?? null,
-          } as SessionRow;
-        });
+        const rows = snapshot.docs.map((d) => adaptSession(d.id, d.data()));
 
         rows.sort((a, b) => b.createdAt - a.createdAt);
         setSessions(rows);
