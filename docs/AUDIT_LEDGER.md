@@ -394,10 +394,55 @@ conversation.
 
 ---
 
+## 2026-08-01 — post-session evaluation took 2-5 minutes
+
+Context: owner reported that after ending even a 12-minute conversation, the
+"Reviewing your English…" spinner ran for 2-5 minutes before the scorecard
+appeared — "unrealistic for anybody to wait."
+
+### F-011 — the evaluation model's default reasoning budget was unbounded — FIXED, VERIFIED
+- **Class**: dependency-default verification at intake. The model's *default*
+  thinking behaviour was never measured, only its output correctness.
+- **File**: `server.ts` (`/api/evaluate`), `src/pedagogy/evaluation.ts`.
+- **Failure scenario**: `gemini-3-flash-preview` defaults to unbounded
+  reasoning. Combined with the large `EVALUATION_SCHEMA` (nested arrays for
+  errors and vocabulary) and a full rubric prompt, one evaluation of a real
+  12-minute transcript took **217.5 seconds**. Every learner sat on a spinner
+  for three and a half minutes after every conversation. Nothing in the repo
+  measured latency, so this shipped and reached production unnoticed.
+- **Measured** (same transcript, model, schema, three-run confirmed):
+  | config | latency |
+  |---|---|
+  | thinking unbounded (the shipped default) | 217.5s |
+  | thinking capped at 1024 | 5.0s |
+  | thinking disabled (0) | 3.7s |
+  | new quick path (small schema, thinking 0) | 2.0-2.5s |
+- **Quality check**: at budget 0 the full evaluation still found the same 4
+  errors, still correctly reused the tracked-weakness label for dedup, and
+  still returned the same CEFR band and index. The 3.6 minutes bought nothing.
+- **Fix**: two changes. (1) Explicit `thinkingConfig` on both evaluation
+  calls — `QUICK_THINKING_BUDGET = 0`, `DEEP_THINKING_BUDGET = 1024`. (2) Split
+  evaluation into a fast learner-facing pass (`/api/evaluate/quick`, tiny
+  schema, ~2s) and the existing deep pass, fired **in parallel** so the
+  learner's wait is the quick call only. The deep pass keeps driving the error
+  ledger and review scheduling in the background; the card fills in underneath
+  if they are still reading, and nothing is lost if they close it.
+- **Verified by**: direct measurement against the live API with a realistic
+  760-word transcript, before and after, three runs on the final config to
+  confirm both latency and score stability (B1/54 every run). `npm run gate`
+  exit 0.
+- **Machine check against recurrence**: four new assertions in
+  `scripts/verify-pedagogy.ts` under "Evaluation latency guards" — they pin
+  both budgets and keep the quick schema from growing into a second deep pass.
+  Falsified: setting `DEEP_THINKING_BUDGET = -1` (the API's "automatic"
+  sentinel, i.e. the exact regression) turns the suite red with exit 1.
+
+---
+
 ## Lessons
 
 ```lessons
-findings: 11   folded: 11   filed: 0   reverted: 0
+findings: 12   folded: 12   filed: 0   reverted: 0
 ```
 
 - LESSON class=C-ABSENCE-IS-ADMISSION phase=review severity=MED
@@ -443,3 +488,11 @@ findings: 11   folded: 11   filed: 0   reverted: 0
 - LESSON class=C-SCHEMA-MIGRATION-LEFT-NO-PATH-FOR-EXISTING-DATA phase=build severity=MED
   src=src/pedagogy/learner.ts escape="The pedagogical-brain rebuild moved customInstructions from users/{uid} to users/{uid}/state/learner. Existing accounts (this owner's own account, discovered while investigating F-009 not reported directly) had real data at the old location -- a saved persona preset -- that the new code never reads. No error, no visible symptom beyond the tutor quietly not applying preferences it used to apply. Found only by directly reading the live document, not by any code review of the migration itself."
   gate_missed="The original pre-merge charter sweep (feat/pedagogical-brain) checked NEW-schema correctness extensively (F-001 through F-008 collectively cover a great deal of the new code's behavior) but never asked 'what happens to data that already existed at the OLD location this rebuild is replacing' -- a schema-relocation is a distinct hazard from a schema-EXTENSION (which sessions/adaptSession already handled, per the very first PR's backward-compatibility work) and was not separately enumerated as its own check." generalize="Any change that MOVES a field from one document/table/path to another (not just adds a field) needs an explicit migration-for-existing-data check as its own charter-sweep line item, distinct from 'does the new schema work for new data.' The existing adaptSession precedent in this same codebase should have been the template extended to this case, not just a solved instance of a different, narrower problem (that one was schema EXTENSION-compatible reading, this one needed active migration since the OLD path is never read by new code at all)."
+
+- LESSON class=C-DEPENDENCY-DEFAULT-LATENCY-UNMEASURED phase=build severity=HIGH
+  src=src/pedagogy/evaluation.ts escape="gemini-3-flash-preview defaults to UNBOUNDED reasoning. Combined with a large nested responseSchema and a full rubric prompt, one post-session evaluation took 217.5 seconds against a real 12-minute transcript -- every learner watched a spinner for 3.5 minutes after every conversation. Shipped to production and only caught when the owner complained it was unusable."
+  gate_missed="Every gate in this repo checks CORRECTNESS -- tsc, the 59-check suite, the build. Not one checks LATENCY, so a config whose output was perfectly correct but 50x too slow passed everything cleanly. The model's default reasoning behaviour was also never itself verified at intake: the SDK surface (thinkingConfig) was confirmed to exist much earlier in the same session while checking other Live API fields, but was never connected to 'what does this default cost me on the evaluation path.'" generalize="For any LLM call on a user-blocking path, the provider's DEFAULT reasoning/thinking budget is a load-bearing performance decision that must be set explicitly and measured against a realistic (not toy) input -- never left to the default and never inferred from a short test payload. More generally: a correctness-only gate suite will pass a change that is unusably slow, so any product with a synchronous model call needs at least one explicit latency measurement against production-sized input before that path ships."
+
+- LESSON class=C-BLOCKING-WORK-NOT-SPLIT-BY-URGENCY phase=plan severity=MED
+  src=src/App.tsx escape="Post-session evaluation was designed as ONE call returning everything -- headline level, per-error analysis, review outcomes, vocabulary, next focus -- so the learner necessarily waited for the slowest, least urgent part of the analysis before seeing the one thing they actually wanted (their score)."
+  gate_missed="The original design optimised for implementation simplicity (one call, one schema, one write) without asking which parts of the payload the user is actually waiting on versus which parts only feed future sessions. Nothing in the charter sweep asks 'is this synchronous work split correctly by urgency', because the classes are oriented to correctness and data-integrity hazards, not perceived latency." generalize="When one call returns both user-facing output and system-maintenance output, split it: the user waits only on their half, the rest runs in parallel/background. Ask of any blocking call -- 'which fields here is the user actually waiting for?' -- and if the answer is a strict subset, that is a two-call design. Applies well beyond LLM calls (reports, dashboards, checkout confirmations)."

@@ -32,10 +32,140 @@ import { CEFR_LEVELS, ERROR_TYPES } from './types';
 import type {
   ErrorItem,
   EvaluationResult,
+  QuickEvaluationResult,
   SkillScores,
   TranscriptMetrics,
 } from './types';
 import { derivedFluencyScore, metricsForPrompt, MIN_GRADEABLE_WORDS } from './metrics';
+
+/**
+ * Reasoning budget for the two evaluation calls.
+ *
+ * These exist because the default (unbounded thinking) made the app unusable:
+ * measured against a real 12-minute transcript, one full evaluation took
+ * 217.5 SECONDS. The learner sat on a loading spinner for three and a half
+ * minutes after every conversation.
+ *
+ * Measured on the same transcript, same model, same schema:
+ *   thinking unbounded (the old default) ... 217.5s
+ *   thinking capped at 1024 tokens ..........  5.0s
+ *   thinking disabled entirely ..............  3.7s
+ *
+ * Quality did not meaningfully suffer at 0: it still found the same errors,
+ * still reused the tracked-weakness labels correctly for deduplication, and
+ * still landed on the same CEFR band. The deep pass keeps a small budget
+ * anyway, since it does the harder judgment work (matching review outcomes,
+ * grouping repeated errors) and 5s is invisible when it runs in the
+ * background. The quick pass gets none, because it is the one the learner is
+ * actually waiting on.
+ */
+export const QUICK_THINKING_BUDGET = 0;
+export const DEEP_THINKING_BUDGET = 1024;
+
+/** Everything the scorecard needs the instant a conversation ends. */
+export const QUICK_EVALUATION_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    gradeable: {
+      type: Type.BOOLEAN,
+      description: 'False only if there is essentially no English to assess.',
+    },
+    not_gradeable_reason: { type: Type.STRING },
+    proficiency_index: {
+      type: Type.INTEGER,
+      description: '0-100 overall spoken proficiency, anchored to the CEFR bands given.',
+    },
+    cefr: { type: Type.STRING, enum: [...CEFR_LEVELS] },
+    encouraging_feedback: {
+      type: Type.STRING,
+      description:
+        'One or two warm sentences addressed to the learner as "you". Reference something they actually said.',
+    },
+    headline_strength: {
+      type: Type.STRING,
+      description: 'One specific thing they did well. Never generic praise.',
+    },
+  },
+  required: ['gradeable', 'proficiency_index', 'cefr', 'encouraging_feedback', 'headline_strength'],
+};
+
+export interface QuickEvaluationPromptInput {
+  transcript: string;
+  metrics: TranscriptMetrics;
+  priorLevel: string;
+  priorProficiencyIndex: number;
+}
+
+/**
+ * Deliberately much shorter than the deep prompt — no error taxonomy, no
+ * review-queue matching, no vocabulary tracking. Every token here is one the
+ * learner is waiting on.
+ */
+export function buildQuickEvaluationPrompt(input: QuickEvaluationPromptInput): string {
+  return `You are a CEFR-certified assessor of SPOKEN English. Give a fast, accurate
+level read on one conversation. Do NOT list errors — another pass does that.
+
+# MEASURED FACTS (already computed — treat as ground truth, do not recount)
+${metricsForPrompt(input.metrics)}
+
+Previous level estimate: ${input.priorLevel} (index ${Math.round(input.priorProficiencyIndex)}/100).
+
+# BANDS (spoken proficiency)
+- 0-24  A1: isolated words and memorised phrases; cannot sustain a turn.
+- 25-44 A2: simple sentences about familiar things; frequent basic errors (~15-25 per 100 words).
+- 45-61 B1: connects ideas, gives reasons; noticeable errors (~8-15 per 100 words) but meaning is clear.
+- 62-77 B2: fluent and detailed; handles abstraction; errors minor (~3-8 per 100 words).
+- 78-89 C1: spontaneous, idiomatic, well-structured; errors rare (~1-3 per 100 words).
+- 90-100 C2: effortless precision, essentially native-like.
+
+Judge by ERROR RATE, never raw error count — a longer conversation contains more
+total errors at identical ability, and must not score lower for it.
+
+Cross-checks: mean length of utterance under 5 words is inconsistent with B1+;
+longest utterance under 12 words is inconsistent with B2+. Do not move more than
+one band from ${input.priorLevel} unless the evidence is unmistakable.
+
+Set gradeable=false ONLY if there is under ${MIN_GRADEABLE_WORDS} words of English
+or it is unintelligible — never merely because the English is weak.
+
+Write encouraging_feedback directly to the learner, warmly, referencing something
+they actually said. Never mention scores, levels, or this rubric.
+
+# TRANSCRIPT
+${input.transcript}`;
+}
+
+interface RawQuickEvaluation {
+  gradeable?: boolean;
+  not_gradeable_reason?: string;
+  proficiency_index?: number;
+  cefr?: string;
+  encouraging_feedback?: string;
+  headline_strength?: string;
+}
+
+export function normalizeQuickEvaluation(
+  raw: RawQuickEvaluation,
+  priorIndex: number,
+): QuickEvaluationResult {
+  if (raw.gradeable === false) {
+    return {
+      proficiencyIndex: -1,
+      cefr: null,
+      encouragingFeedback:
+        String(raw.encouraging_feedback ?? '').trim() ||
+        'We did not catch enough speech to give feedback this time — try speaking a little longer next session.',
+      headlineStrength: '',
+      notGradeableReason: raw.not_gradeable_reason ?? 'Not enough English speech to assess.',
+    };
+  }
+  return {
+    proficiencyIndex: clampScore(raw.proficiency_index, priorIndex),
+    cefr: asCefr(raw.cefr, null),
+    encouragingFeedback: String(raw.encouraging_feedback ?? '').trim() || 'Good work today.',
+    headlineStrength: String(raw.headline_strength ?? '').trim(),
+  };
+}
 
 export const EVALUATION_SCHEMA: Schema = {
   type: Type.OBJECT,

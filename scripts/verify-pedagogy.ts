@@ -16,6 +16,11 @@ import {
   selectReviewQueue,
 } from '../src/pedagogy/srs';
 import { computeMetrics, derivedFluencyScore, isGradeable } from '../src/pedagogy/metrics';
+import {
+  DEEP_THINKING_BUDGET,
+  QUICK_EVALUATION_SCHEMA,
+  QUICK_THINKING_BUDGET,
+} from '../src/pedagogy/evaluation';
 import { applyEvaluation, defaultLearnerModel, hydrate, localDay } from '../src/pedagogy/learner';
 import { indexToCefr, isWorthCorrecting } from '../src/pedagogy/cefr';
 import type { EvaluatedError, EvaluationResult, SkillScores } from '../src/pedagogy/types';
@@ -394,6 +399,38 @@ section('Robustness');
   check(
     'localDay uses the local calendar day, not UTC',
     localDay(new Date(2026, 7, 1, 2, 30)) === '2026-08-01',
+  );
+}
+
+// ------------------------------------------------ evaluation latency guards
+section('Evaluation latency guards');
+{
+  // These are regression guards for a defect that made the product unusable:
+  // with the model's default (unbounded) reasoning budget, one evaluation of a
+  // real 12-minute transcript took 217.5 SECONDS. The learner stared at a
+  // spinner for three and a half minutes after every single conversation.
+  //
+  // Latency itself cannot be asserted here (it needs a live API call), but the
+  // *cause* can be: if either budget is ever unset or raised without thought,
+  // these fail loudly instead of the regression reaching a learner.
+  check(
+    'the quick path — the only one a learner waits on — disables thinking entirely',
+    QUICK_THINKING_BUDGET === 0,
+    `got ${QUICK_THINKING_BUDGET}`,
+  );
+  check(
+    'the deep path caps thinking rather than leaving it unbounded',
+    DEEP_THINKING_BUDGET > 0 && DEEP_THINKING_BUDGET <= 2048,
+    `got ${DEEP_THINKING_BUDGET} (unbounded/large budgets cost minutes, not seconds)`,
+  );
+  check(
+    'the quick schema stays small — it must not grow into a second deep pass',
+    Object.keys(QUICK_EVALUATION_SCHEMA.properties ?? {}).length <= 8,
+    `got ${Object.keys(QUICK_EVALUATION_SCHEMA.properties ?? {}).length} properties`,
+  );
+  check(
+    'the quick schema never asks for per-error analysis (that is the deep pass)',
+    !('errors' in (QUICK_EVALUATION_SCHEMA.properties ?? {})),
   );
 }
 

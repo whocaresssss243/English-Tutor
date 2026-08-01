@@ -1,31 +1,52 @@
-import { ArrowRight, Check, MessageCircle, Target, TrendingDown, TrendingUp, X } from 'lucide-react';
+import {
+  ArrowRight,
+  Check,
+  Loader2,
+  MessageCircle,
+  Target,
+  TrendingDown,
+  TrendingUp,
+  X,
+} from 'lucide-react';
 import { cn } from '../lib/utils';
 import { LevelBadge } from './LevelBadge';
 import { indexToCefr } from '../pedagogy/cefr';
-import type { EvaluationResult, TranscriptMetrics } from '../pedagogy/types';
+import type {
+  EvaluationResult,
+  QuickEvaluationResult,
+  TranscriptMetrics,
+} from '../pedagogy/types';
 
 /**
- * Post-session feedback.
+ * Post-session feedback, rendered in two stages.
  *
- * The original showed a single percentage and one sentence. Everything the
- * evaluator found beyond one error string was discarded before it reached the
- * learner, which meant the most useful output of the whole system — the actual
- * corrections — was thrown away.
+ * The learner sees this the moment the fast evaluation returns — a level, a
+ * sentence of feedback, and the deterministic stats (which cost nothing, since
+ * they are computed locally). The detailed breakdown fills in underneath when
+ * the background analysis lands, and if the learner closes the card before
+ * then, nothing is lost: that analysis still writes to their learner model.
+ *
+ * This exists because the single-call version made them wait up to 3.5 minutes
+ * on a spinner before seeing anything at all.
  */
 export function SessionSummary({
-  evaluation,
+  quick,
+  deep,
+  deepFailed,
   metrics,
   previousIndex,
   onClose,
 }: {
-  evaluation: EvaluationResult;
+  quick: QuickEvaluationResult;
+  deep: EvaluationResult | null;
+  deepFailed: boolean;
   metrics: TranscriptMetrics;
   previousIndex: number;
   onClose: () => void;
 }) {
-  const notGradeable = evaluation.proficiencyIndex < 0;
-  const delta = notGradeable ? 0 : evaluation.proficiencyIndex - previousIndex;
-  const level = evaluation.cefr ?? indexToCefr(evaluation.proficiencyIndex);
+  const notGradeable = quick.proficiencyIndex < 0;
+  const delta = notGradeable ? 0 : quick.proficiencyIndex - previousIndex;
+  const level = quick.cefr ?? indexToCefr(quick.proficiencyIndex);
 
   return (
     <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
@@ -51,7 +72,7 @@ export function SessionSummary({
             <div className="rounded-2xl bg-slate-50 border border-slate-200 p-5 text-center space-y-2">
               <p className="font-bold text-slate-700">Not enough speech to score this one</p>
               <p className="text-sm text-slate-500">
-                {evaluation.notGradeableReason ??
+                {quick.notGradeableReason ??
                   'Try a slightly longer conversation next time and we will give you a full breakdown.'}
               </p>
               <p className="text-sm text-slate-500">
@@ -60,20 +81,19 @@ export function SessionSummary({
             </div>
           ) : (
             <>
+              {/* ---- Immediate: level, feedback, and locally-computed stats ---- */}
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-indigo-50/40 border border-indigo-100 p-5">
                 <div className="space-y-2">
                   <p className="text-[10px] font-bold text-indigo-400 uppercase tracking-widest">
                     Level for this conversation
                   </p>
-                  <LevelBadge level={level} index={evaluation.proficiencyIndex} size="lg" />
+                  <LevelBadge level={level} index={quick.proficiencyIndex} size="lg" />
                 </div>
                 {Math.abs(delta) >= 1 && (
                   <div
                     className={cn(
                       'flex items-center gap-1.5 px-3 py-2 rounded-full font-bold text-sm',
-                      delta > 0
-                        ? 'bg-emerald-50 text-emerald-700'
-                        : 'bg-amber-50 text-amber-700',
+                      delta > 0 ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700',
                     )}
                   >
                     {delta > 0 ? <TrendingUp size={16} /> : <TrendingDown size={16} />}
@@ -83,22 +103,19 @@ export function SessionSummary({
                 )}
               </div>
 
-              {evaluation.encouragingFeedback && (
+              {quick.encouragingFeedback && (
                 <p className="text-slate-700 font-medium leading-relaxed bg-white border border-slate-100 rounded-2xl p-4">
-                  {evaluation.encouragingFeedback}
+                  {quick.encouragingFeedback}
                 </p>
               )}
 
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                <SkillTile label="Grammar" value={evaluation.skills.grammar} />
-                <SkillTile label="Vocab" value={evaluation.skills.vocabulary} />
-                <SkillTile label="Fluency" value={evaluation.skills.fluency} />
-                <SkillTile label="Pronun." value={evaluation.skills.pronunciation} />
-                <SkillTile label="Flow" value={evaluation.skills.discourse} />
-              </div>
+              {quick.headlineStrength && !deep && (
+                <div className="flex gap-2 text-sm text-slate-700">
+                  <Check size={16} className="text-emerald-500 shrink-0 mt-0.5" />
+                  <span>{quick.headlineStrength}</span>
+                </div>
+              )}
 
-              {/* Talk-time is the metric most predictive of progress, and the
-                  one learners can act on immediately. */}
               <div className="rounded-2xl border border-slate-100 p-4 space-y-2">
                 <div className="flex items-center justify-between">
                   <p className="text-xs font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
@@ -124,69 +141,94 @@ export function SessionSummary({
                 </p>
               </div>
 
-              {evaluation.strengths.length > 0 && (
-                <div className="space-y-2">
-                  <p className="text-xs font-bold text-emerald-600 uppercase tracking-wider">
-                    What you did well
-                  </p>
-                  <ul className="space-y-1.5">
-                    {evaluation.strengths.map((s, i) => (
-                      <li key={i} className="flex gap-2 text-sm text-slate-700">
-                        <Check size={16} className="text-emerald-500 shrink-0 mt-0.5" />
-                        <span>{s}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
+              {/* ---- Arrives a moment later, in the background ---- */}
+              {deep ? (
+                <>
+                  {deep.skills && (
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                      <SkillTile label="Grammar" value={deep.skills.grammar} />
+                      <SkillTile label="Vocab" value={deep.skills.vocabulary} />
+                      <SkillTile label="Fluency" value={deep.skills.fluency} />
+                      <SkillTile label="Pronun." value={deep.skills.pronunciation} />
+                      <SkillTile label="Flow" value={deep.skills.discourse} />
+                    </div>
+                  )}
 
-              {evaluation.errors.length > 0 && (
-                <div className="space-y-2">
-                  <p className="text-xs font-bold text-indigo-600 uppercase tracking-wider">
-                    Things to practise ({evaluation.errors.length})
-                  </p>
-                  <p className="text-xs text-slate-400 font-medium -mt-1">
-                    Mohi will work these back into your next conversations — you do not need to
-                    memorise them.
-                  </p>
-                  <div className="space-y-2">
-                    {evaluation.errors.map((err, i) => (
-                      <div
-                        key={i}
-                        className="rounded-2xl border border-slate-100 bg-slate-50/50 p-3 space-y-1.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-slate-600">{err.label}</span>
-                          <span className="text-[10px] font-bold text-slate-400 uppercase shrink-0">
-                            {err.type}
-                            {err.occurrences > 1 && ` ×${err.occurrences}`}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2 text-sm flex-wrap">
-                          <span className="text-slate-500 line-through decoration-red-300">
-                            {err.learnerSaid}
-                          </span>
-                          <ArrowRight size={14} className="text-slate-300 shrink-0" />
-                          <span className="font-bold text-emerald-700">{err.correctForm}</span>
-                        </div>
-                        {err.explanation && (
-                          <p className="text-xs text-slate-500">{err.explanation}</p>
-                        )}
+                  {deep.strengths.length > 0 && (
+                    <div className="space-y-2">
+                      <p className="text-xs font-bold text-emerald-600 uppercase tracking-wider">
+                        What you did well
+                      </p>
+                      <ul className="space-y-1.5">
+                        {deep.strengths.map((s, i) => (
+                          <li key={i} className="flex gap-2 text-sm text-slate-700">
+                            <Check size={16} className="text-emerald-500 shrink-0 mt-0.5" />
+                            <span>{s}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {deep.errors.length > 0 && (
+                    <div className="space-y-2">
+                      <p className="text-xs font-bold text-indigo-600 uppercase tracking-wider">
+                        Things to practise ({deep.errors.length})
+                      </p>
+                      <p className="text-xs text-slate-400 font-medium -mt-1">
+                        Mohi will work these back into your next conversations — you do not need to
+                        memorise them.
+                      </p>
+                      <div className="space-y-2">
+                        {deep.errors.map((err, i) => (
+                          <div
+                            key={i}
+                            className="rounded-2xl border border-slate-100 bg-slate-50/50 p-3 space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-slate-600">{err.label}</span>
+                              <span className="text-[10px] font-bold text-slate-400 uppercase shrink-0">
+                                {err.type}
+                                {err.occurrences > 1 && ` ×${err.occurrences}`}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 text-sm flex-wrap">
+                              <span className="text-slate-500 line-through decoration-red-300">
+                                {err.learnerSaid}
+                              </span>
+                              <ArrowRight size={14} className="text-slate-300 shrink-0" />
+                              <span className="font-bold text-emerald-700">{err.correctForm}</span>
+                            </div>
+                            {err.explanation && (
+                              <p className="text-xs text-slate-500">{err.explanation}</p>
+                            )}
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+                    </div>
+                  )}
 
-              {evaluation.nextFocus && (
-                <div className="rounded-2xl bg-indigo-600 text-white p-4 flex gap-3">
-                  <Target size={18} className="shrink-0 mt-0.5" />
-                  <div>
-                    <p className="text-[10px] font-bold uppercase tracking-widest opacity-70">
-                      Next time
-                    </p>
-                    <p className="font-medium text-sm mt-0.5">{evaluation.nextFocus}</p>
-                  </div>
+                  {deep.nextFocus && (
+                    <div className="rounded-2xl bg-indigo-600 text-white p-4 flex gap-3">
+                      <Target size={18} className="shrink-0 mt-0.5" />
+                      <div>
+                        <p className="text-[10px] font-bold uppercase tracking-widest opacity-70">
+                          Next time
+                        </p>
+                        <p className="font-medium text-sm mt-0.5">{deep.nextFocus}</p>
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : deepFailed ? (
+                <p className="text-xs text-slate-400 font-medium text-center py-2">
+                  The detailed breakdown could not be generated this time. Your level and streak are
+                  saved.
+                </p>
+              ) : (
+                <div className="flex items-center justify-center gap-2 text-xs text-slate-400 font-medium py-3">
+                  <Loader2 size={14} className="animate-spin" />
+                  Working out the details — you can close this whenever you like.
                 </div>
               )}
             </>
