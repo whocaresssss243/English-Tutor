@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getAuth, signInWithPopup, GoogleAuthProvider, signOut } from 'firebase/auth';
+import { getAuth, signInWithRedirect, GoogleAuthProvider, signOut } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
@@ -7,13 +7,20 @@ const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 
+/**
+ * signInWithRedirect, not signInWithPopup.
+ *
+ * The popup version fails silently and often: reproduced auth/popup-blocked
+ * directly in testing, and it's a well-known fragile pattern beyond that —
+ * Safari's Intelligent Tracking Prevention and ordinary popup-blocker
+ * settings both interfere with it. Redirect navigates the whole page to
+ * Google and back, so there is no popup window to block. Any error from the
+ * redirect is caught by getRedirectResult() in App.tsx on load, not here —
+ * this function itself has nothing to await, since the page navigates away.
+ */
 export const loginWithGoogle = async () => {
   const provider = new GoogleAuthProvider();
-  try {
-    await signInWithPopup(auth, provider);
-  } catch (error) {
-    console.error("Error signing in with Google", error);
-  }
+  await signInWithRedirect(auth, provider);
 };
 
 export const logout = async () => {

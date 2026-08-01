@@ -67,10 +67,20 @@ async function startServer() {
    * Mint an ephemeral Live API token.
    *
    * The session config is assembled and locked HERE, not on the client, via
-   * liveConnectConstraints + lockAdditionalFields: []. A stolen token is
-   * therefore only usable to hold one English-tutoring conversation, once,
-   * within the next two minutes — it cannot be repurposed to call the model for
-   * anything else.
+   * liveConnectConstraints. Setting that field already locks every field
+   * named inside it (per the SDK's own docs) — a stolen token is therefore
+   * only usable to hold one English-tutoring conversation, once, within the
+   * next two minutes; it cannot be repurposed to call the model for anything
+   * else, override the system instruction, or drop the tool definitions.
+   *
+   * There is deliberately no lockAdditionalFields here. It was here
+   * originally (redundantly — everything that needs locking is already named
+   * above) and, combined specifically with `tools` being present, the live
+   * API rejects the request outright with "field_mask is invalid for
+   * BidiGenerateContentSetup" (400 INVALID_ARGUMENT). Confirmed by isolation
+   * against the real API: tools alone works, lockAdditionalFields: [] alone
+   * works, the two together fail every time. Do not re-add it without
+   * re-testing against a live token mint call first.
    */
   app.post(
     "/api/live-token",
@@ -128,8 +138,6 @@ async function startServer() {
                 },
               },
             },
-            // Everything above is frozen; the client cannot widen it.
-            lockAdditionalFields: [],
           },
         });
 

@@ -8,7 +8,7 @@ import {
   MessageSquare,
   Volume2,
 } from 'lucide-react';
-import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
+import { getRedirectResult, onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   addDoc,
   collection,
@@ -119,6 +119,28 @@ export default function App() {
 
     return unsubscribe;
   }, [setLearnerState]);
+
+  // signInWithRedirect navigates away entirely, so any failure (wrong
+  // Firebase config, an unauthorized domain, the user closing the Google
+  // screen) can only be observed here, once, when the app reloads after
+  // Google sends them back. Without this, such a failure is invisible —
+  // the learner just lands back on the sign-in screen with no explanation,
+  // which is exactly the "page just refreshes" symptom this replaces.
+  useEffect(() => {
+    getRedirectResult(auth).catch((err) => {
+      console.error('Sign-in redirect failed', err);
+      const code = (err as { code?: string })?.code;
+      if (code === 'auth/unauthorized-domain') {
+        setSummaryError(
+          "Sign-in isn't set up for this web address yet. This needs to be added to the project's authorized domains — the site owner needs to fix this.",
+        );
+      } else if (code === 'auth/network-request-failed') {
+        setSummaryError('Sign-in failed — check your internet connection and try again.');
+      } else if (code && code !== 'auth/cancelled-popup-request') {
+        setSummaryError('Sign-in did not complete. Please try again.');
+      }
+    });
+  }, []);
 
   const getIdToken = useCallback(async () => {
     const current = auth.currentUser;

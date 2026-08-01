@@ -176,10 +176,161 @@ first entry, seeded from that sweep.
 
 ---
 
+## 2026-08-01 — production sign-in failure, first real deploy
+
+Context: the owner deployed to Cloud Run (per the deploy tooling above) and
+reported "not letting me sign in, page just refreshes." Investigated by
+actually reproducing it in a browser rather than reasoning from the
+description alone.
+
+### F-005 — Google sign-in used signInWithPopup, which fails under ordinary conditions — FIXED, PARTIALLY VERIFIED
+- **Class**: dependency-default verification at intake — of my own earlier
+  work, not a third-party dependency. The original charter sweep verified
+  identity was enforced SERVER-SIDE (ID token verification, Firestore rules)
+  extensively, but never verified the CLIENT-SIDE mechanism used to obtain
+  that token in the first place actually works under realistic browser
+  conditions.
+- **File**: `src/firebase.ts` (`loginWithGoogle`).
+- **Failure scenario**: reproduced directly — clicked the real sign-in
+  button in a live browser and captured `FirebaseError: Firebase: Error
+  (auth/popup-blocked)`. `signInWithPopup` depends on a popup window the
+  browser is free to block, and commonly does: Safari's Intelligent Tracking
+  Prevention and ordinary popup-blocker settings both interfere with it. The
+  original code's catch block only did `console.error` with no user-facing
+  signal, so a blocked popup looks exactly like "nothing happens" or "the
+  page just refreshes" to anyone not holding devtools open — which is
+  precisely the symptom reported.
+- **Fix**: switched to `signInWithRedirect`, which navigates the whole page
+  instead of opening a window, so there is no popup for a browser to block.
+  Added `getRedirectResult(auth)` on mount in `App.tsx` to catch any error
+  from the redirect flow and surface it through the existing error banner —
+  closing the same silent-failure pattern as F-003, now in the auth path
+  specifically.
+- **Verified by**: `npm run gate` (typecheck + 59 checks + build, exit 0).
+  Reproduced the original `auth/popup-blocked` error live, then confirmed
+  the same click sequence against the fixed code throws no error and issues
+  no popup. NOT verified: full end-to-end OAuth completion — that needs
+  real Google credentials I don't have and shouldn't obtain. Marked
+  partially verified rather than fully verified for that reason; the owner
+  completing one real sign-in after deploy is the remaining check.
+
+### F-006 — the Cloud Run URL I had the owner deploy to was never an authorized Firebase Auth domain — FIXED (config), OPEN (owner action pending)
+- **Class**: dependency-default verification at intake, again — same shape
+  as F-004 (verify the deploy MECHANISM, not just the artifact), applied to
+  a different surface: whether the deployed app's OWN sign-in works at the
+  URL the deploy produces.
+- **File**: the `gcloud run deploy english-tutor ...` command given earlier
+  in this same session.
+- **Failure scenario**: confirmed by reading Firebase's live auth config
+  directly (Identity Toolkit API, not guessed): `authorizedDomains`
+  contained `remix-english-tutor-114712078704.us-west1.run.app` (an older
+  AI Studio deployment of a differently-named service) but not
+  `english-tutor-114712078704.us-west1.run.app` — the domain my own deploy
+  command actually produced, since I named the Cloud Run service
+  `english-tutor` without checking against the existing authorized-domains
+  list first. Sign-in would fail here regardless of the popup-vs-redirect
+  question, because Firebase Auth checks the requesting origin against this
+  list independent of which sign-in method is used.
+- **Fix**: NOT made via API. This project's authorized-domains list serves
+  many other live apps (hercare, biteaze-f-b-consultancy, ca-prep, several
+  more) — a scripted PATCH replacing the array risks silently dropping all
+  of them if anything about the request is even slightly wrong. Gave the
+  owner the Console UI path instead (Authentication → Settings → Authorized
+  domains → Add domain), which can only append, not overwrite.
+- **Verified by**: read the live config directly via
+  `identitytoolkit.googleapis.com/admin/v2/projects/.../config` and
+  confirmed the exact domain string is absent. **Update: owner confirmed
+  the domain was added.** Status → FIXED for the Firebase Auth layer.
+
+### F-006b — the same gap recurred at a THIRD, separate allowlist layer
+- **Class**: same as F-006 — a new deploy identifier never checked against
+  every system that maintains its own opinion about valid identifiers for
+  this app. F-006 found this was true for Firebase Auth's domain list; it
+  turned out to also be true, independently, for the underlying Google Cloud
+  API key's HTTP referrer restrictions — a completely different config
+  surface (`apikeys.googleapis.com`, not `identitytoolkit.googleapis.com`).
+- **Failure scenario**: after F-006's fix, the owner still saw sign-in fail,
+  now with a *different* error — `auth/requests-from-referer-...` rather
+  than the domain-list rejection. Confirmed by direct lookup
+  (`gcloud services api-keys list` + `get-key-string`, matched precisely
+  against the exact key value in `firebase-applet-config.json`, not
+  assumed): the "Browser key (auto created by Firebase)" this app actually
+  uses has an `allowedReferrers` restriction list containing
+  `*remix-english-tutor-...run.app/*` but not `*english-tutor-...run.app/*`
+  — the same naming gap as F-006, one layer deeper.
+- **Fix**: NOT made via API here either, and for a materially higher-stakes
+  reason than F-006 — this exact key is shared with `biteaze.com`, a real
+  production site, not just other Cloud Run test deployments. `gcloud
+  services api-keys update --allowed-referrers` replaces the entire list;
+  there is no append flag. Constructing the full replacement list by hand
+  and risking one character wrong against live production auth was not a
+  risk worth taking when the Console UI adds one row without touching the
+  rest. Owner given exact navigation, told explicitly there are two
+  identically-named keys and how to tell them apart (by the key's ending
+  characters, since both share the same `AIzaSy` prefix common to all such
+  keys — first attempt at disambiguating by prefix was wrong for exactly
+  this reason and had to be corrected to disambiguate by suffix instead).
+- **Verified by**: matched the exact key string via `get-key-string`, not
+  inferred from display name (there are two keys with the identical display
+  name "Browser key (auto created by Firebase)"). Not yet independently
+  reverified after the owner's fix.
+
+### F-007 — ephemeral token minting crashed on every real request: tools + lockAdditionalFields interaction
+- **Class**: dependency-default verification at intake. `lockAdditionalFields: []`
+  was verified against the SDK's OWN doc comment examples earlier this
+  session (Case 4 showed an empty array as a valid, documented shape) — but
+  never tested against the live API with the actual production request
+  shape, which includes `tools`. The doc example never combined empty
+  `lockAdditionalFields` with `tools` present.
+- **File**: `server.ts`, `/api/live-token` route.
+- **Failure scenario**: EVERY attempt to start a conversation failed — this
+  broke the core feature of the product on the first real deploy. Owner
+  reported `{"error":"token_mint_failed","message":"...field_mask is
+  invalid for BidiGenerateContentSetup..."}`. Root-caused by isolation
+  against the real API rather than reasoning from the error string alone:
+  wrote a minimal repro script, confirmed `tools` alone succeeds,
+  `lockAdditionalFields: []` alone succeeds, the two together fail on every
+  attempt. `lockAdditionalFields` was also redundant even when it worked —
+  per the same doc comments, setting `liveConnectConstraints.config` already
+  locks every field named inside it; `lockAdditionalFields` is only for
+  locking fields NOT already present there, and none needed it.
+- **Fix**: removed `lockAdditionalFields: []` entirely. No security
+  regression — confirmed via the doc semantics above, not assumed.
+- **Verified by**: the minimal repro script called the real
+  `ai.authTokens.create()` endpoint with the real (Secret-Manager-stored,
+  independently key-validated) API key and the exact production config
+  shape, both before the fix (reproduced the exact error text the owner
+  saw) and after (succeeded). `npm run gate` exit 0.
+
+### F-008 — a server-side error was reported to the learner as "check your internet connection"
+- **Class**: failure ≠ absence, cousin case — not conflating failure with
+  absence, but conflating two DIFFERENT failure causes (never reached the
+  server vs. reached it and got an error back) under one misleading message.
+- **File**: `src/services/live.ts`, `describeError` and `fetchToken`.
+- **Failure scenario**: owner hit F-007's crash and was told "We could not
+  reach the tutor. Check your internet connection and try again" — actively
+  wrong guidance, since a real HTTP response had come back from the server;
+  the internet plainly worked. Caught only because the owner pushed back
+  ("even though internet on") rather than acting on the bad advice.
+- **Fix**: split the single `token-failed` code (which covered both "fetch()
+  itself threw" and "got a non-2xx response") into `connection-failed`
+  (never reached the server — THIS is the internet-check case) and a new
+  `server-error` (reached the server, it returned an error — different
+  message: "reached our server, but something went wrong there... let the
+  site owner know", no blame placed on the learner's connection). Removed
+  the now-dead `token-failed` code rather than leaving it unreachable.
+- **Verified by**: `npm run gate` exit 0. Not independently re-triggered
+  against a live failing request post-fix (the underlying F-007 crash this
+  message was masking is now fixed, so this specific message is harder to
+  re-trigger on demand) — correctness verified by tracing every throw site
+  for the old code to its new one, not by reproduction.
+
+---
+
 ## Lessons
 
 ```lessons
-findings: 4   folded: 4   filed: 0   reverted: 0
+findings: 9   folded: 9   filed: 0   reverted: 0
 ```
 
 - LESSON class=C-ABSENCE-IS-ADMISSION phase=review severity=MED
@@ -197,3 +348,23 @@ findings: 4   folded: 4   filed: 0   reverted: 0
 - LESSON class=C-UNVERIFIED-DEPLOY-MECHANISM phase=ops severity=MED
   src=firebase.json escape="Handed off a PR recommending 'firebase deploy --only firestore:rules' as the deploy step, verifying only that the rules CONTENT was correct and the rules-before-client ORDER was correct. Never checked whether firebase.json/.firebaserc — the files that let that command run at all — existed in the repo. They didn't; the command failed immediately with 'Not in a Firebase app directory.'"
   gate_missed="The charter sweep covered the diff that shipped in the PR, but the deploy INSTRUCTION given alongside it was never itself swept as a deliverable — 'verify the artifact is correct' and 'verify the mechanism to apply the artifact exists and works' are different checks, and only the first ran. Compounded by a real external bug: firebase-tools' :rules subtarget can silently no-op on a multi-database project while exiting 0, so even a naive fix here could have produced a false-green deploy." generalize="Any handoff instruction of the shape 'run command X to apply artifact Y' needs X itself verified to exist and work in the target environment, not just Y verified to be correct in isolation — a correct artifact with no working delivery path is exactly as undeployed as a wrong one, and looks identical from the artifact's own diff."
+
+- LESSON class=C-CLIENT-AUTH-MECHANISM-UNTESTED phase=review severity=HIGH
+  src=src/firebase.ts:13 escape="loginWithGoogle used signInWithPopup. The original charter sweep verified identity was enforced server-side (ID token verification in server/auth.ts, firestore.rules uid checks) in real depth, but never once exercised the actual sign-in button in a real browser -- so a popup-blocker dependency in the single entry point to the entire app shipped and reached production undetected."
+  gate_missed="'Identity has an enforcing authority' was swept thoroughly for the RECEIVING end (does the server correctly verify a token) but the class never extended to the ISSUING end (can a user actually obtain a token in the first place). Server-side-only auth verification is necessary but not sufficient -- it silently assumes the client-side credential-acquisition step just works, and nothing in tsc or the build catches a browser API being fine at compile time but hostile at runtime." generalize="Any auth flow swept for server-side token verification needs a SEPARATE, explicit check for the client-side credential-acquisition mechanism, exercised in an actual browser, not reasoned about from the SDK call site alone. Popups, third-party cookies, and other browser-policy-gated features are exactly the kind of thing that types and unit tests cannot catch and only a real browser reproduction can."
+
+- LESSON class=C-DEPLOY-OUTPUT-UNCHECKED-AGAINST-DOWNSTREAM-CONFIG phase=ops severity=HIGH
+  src=firebase.json escape="Gave the owner a `gcloud run deploy english-tutor` command without checking the resulting URL (english-tutor-114712078704.us-west1.run.app) against Firebase Auth's existing authorized-domains list first. It wasn't there -- a differently-named older deployment (remix-english-tutor-...) was, but not the one this exact command would produce -- so sign-in was broken from the moment of first deploy, independent of and in addition to the popup bug above."
+  gate_missed="F-004 already established 'verify the deploy mechanism, not just the artifact' as a lesson, but that check stopped at 'does the deploy command run and complete.' It never extended one step further to 'does the ARTIFACT THE DEPLOY PRODUCES (a new URL) satisfy every OTHER system that already has an opinion about which URLs are valid (here, Firebase Auth's allowlist).' The same class recurred at a different layer because the generalization from F-004 wasn't carried far enough." generalize="A deploy that produces a NEW identifier (URL, hostname, service name) must be checked against every other system that maintains its own allowlist/registry of valid identifiers for this app -- auth domain lists, CORS allowlists, webhook allowlists, DNS -- before declaring the deploy command itself sufficient. 'The deploy succeeded' and 'the deployed thing is reachable/usable by every dependent system' are different claims."
+
+- LESSON class=C-DEPLOY-OUTPUT-UNCHECKED-AGAINST-DOWNSTREAM-CONFIG phase=ops severity=HIGH
+  src=docs/AUDIT_LEDGER.md#f-006b escape="Fixing F-006 (Firebase Auth's authorized-domains list) was treated as sufficient. It was not -- the SAME new-URL-never-registered shape recurred independently at a THIRD layer minutes later: the Google Cloud API key's own HTTP referrer restrictions, a completely different API (apikeys.googleapis.com vs identitytoolkit.googleapis.com) with its own separate allowlist that also still said 'remix-english-tutor' instead of 'english-tutor'."
+  gate_missed="Even after writing F-006's own generalization ('check every system with an opinion about valid identifiers'), the enumeration of WHICH systems have such an opinion was still incomplete -- Firebase Auth's domain list was checked because it produced the visible error first, not because a full inventory of allowlists-that-gate-this-app was made. A single fix that resolves the symptom in front of you is not evidence the class is closed." generalize="When a bug shape recurs even once (F-004 -> F-006), assume there are MORE instances of it than the ones already found, and enumerate the full set of gating systems mechanically (grep for every allowlist/restriction API this project's credentials touch: Firebase Auth domains, API key referrer/IP/app restrictions, CORS config, OAuth consent screen authorized origins, webhook allowlists) rather than fixing one and moving on. This is the same principle as fable-mind's own Law 11 (loop until dry, per-angle) applied to infrastructure allowlists specifically."
+
+- LESSON class=C-DISAMBIGUATION-CUE-SHARED-NOT-DISTINCT phase=ops severity=LOW
+  src=docs/AUDIT_LEDGER.md#f-006b escape="Told the owner to identify the correct API key among two identically-named ones by its value's STARTING characters (AIzaSyDchCS4W...). Both keys start with AIzaSy -- the standard prefix shared by every Google API key of this type -- so this was not actually a distinguishing cue at all. Owner correctly pushed back ('both start same, end different') before acting on it."
+  gate_missed="Had the two full key strings in hand (fetched via get-key-string specifically to be precise) but picked the wrong substring to hand off as the disambiguator, without checking whether that substring was actually shared boilerplate across the two candidates before presenting it as distinguishing." generalize="When handing off a disambiguating cue between two similar-looking values (API keys, hashes, IDs), verify the cue is actually unique to the target BEFORE handing it off -- diff the two full strings, don't intuit which part looks distinctive. A prefix is very often the least distinguishing part of a generated identifier, since prefixes commonly encode format/type rather than identity."
+
+- LESSON class=C-ERROR-CAUSE-CONFLATED-UNDER-ONE-MESSAGE phase=build severity=MED
+  src=src/services/live.ts:91 escape="A single TutorErrorCode (token-failed) covered two causally different failures -- fetch() itself throwing (never reached the server) and a non-2xx HTTP response (reached it, got an error) -- and both were shown to the learner as 'check your internet connection.' When F-007's crash surfaced, the owner was told to check their internet for a bug that was 100% server-side, and had to explicitly say 'even though internet on' before this got corrected."
+  gate_missed="F-001 and F-003 earlier this same session established the pattern of giving deliberately different messages for different failure causes (read failure vs empty history; degraded-but-proceeding vs full success) -- but this specific pair of causes (unreachable vs reached-with-error) was never swept the same way, because both routes happened to share one HTTP-fetch code block and it was easier to give them one error code than to split the branch." generalize="Any catch/error-handling block that can be entered via more than one root cause needs a code PER root cause, not per code block -- a shared catch block is a strong hint the codes were merged for implementation convenience rather than because the causes are actually the same from the user's point of view. Sweep every multi-cause catch block in the codebase for this, not just the one a user happened to hit."

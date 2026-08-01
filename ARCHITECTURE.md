@@ -35,8 +35,19 @@ them only in a PR description.
 
 **The API key never reaches the browser.** It is held only by `server.ts`, which
 mints ephemeral tokens whose Live config (model, modality, tools, transcription,
-system instruction) is locked server-side. A stolen token can hold one English
-tutoring conversation, once, within two minutes — nothing else.
+system instruction) is locked server-side, via `liveConnectConstraints` alone —
+setting that already locks every field named inside it. A stolen token can hold
+one English tutoring conversation, once, within two minutes — nothing else.
+
+Do **not** add `lockAdditionalFields` to that call. It's redundant (everything
+that needs locking is already named in `liveConnectConstraints.config`) and,
+specifically when combined with `tools` being present, the live API rejects the
+request outright with `field_mask is invalid for BidiGenerateContentSetup`
+(400). This broke every conversation on the first real deploy — see
+`docs/AUDIT_LEDGER.md` F-007 for the isolation that found it. If you need to
+re-add it for some new reason, test against a live token mint call first, not
+just against the SDK's doc examples (which show it in isolation, never
+combined with `tools`).
 
 ## The tutoring brain
 
@@ -165,11 +176,47 @@ bug above. Firebase Console → Firestore Database → select the
 Rules tab → confirm "Last published" is recent and the shown rules match
 `firestore.rules` in this repo.
 
+### Deploying the app itself — checklist
+
+`gcloud run deploy <service-name> --source=. ...` creates a URL of the shape
+`<service-name>-<project-number>.<region>.run.app`. That URL is **not**
+automatically usable for sign-in — Firebase Auth checks the request's origin
+against a project-wide allowlist, and a brand-new service name produces a
+brand-new URL that will not be on it (see `docs/AUDIT_LEDGER.md` F-006 — this
+happened on the first real deploy). Before or immediately after deploying a
+service under a new name:
+
+1. Firebase Console → Authentication → Settings → Authorized domains → Add
+   domain → the exact `.run.app` URL the deploy printed.
+2. This project's authorized-domains list is shared with several other apps
+   under the same Firebase project. Only ever **add** a domain there — never
+   script a bulk update to that list, since a mistake in the request body
+   would silently break sign-in for everything else on it too.
+3. **Also check the API key's own referrer restrictions** — a separate
+   allowlist on a separate API (`apikeys.googleapis.com`, not
+   `identitytoolkit.googleapis.com`), and just as easy to miss (see
+   `docs/AUDIT_LEDGER.md` F-006b — it *was* missed, the first time). Google
+   Cloud Console → APIs & Services → Credentials → the "Browser key" whose
+   value matches `firebaseConfig.apiKey` (there are two similarly-named
+   Browser keys on this project — match the full key string, or at least
+   several characters from the *end*, not the start: every key of this type
+   shares the same `AIzaSy` prefix, so the start never distinguishes them) →
+   Website restrictions → Add an item → the same `.run.app` URL, wrapped as
+   `*<url>/*` to match the existing entries' pattern. This key is shared with
+   `biteaze.com` (real production traffic) — same rule as above, only ever
+   add a row, never script a replacement of the list.
+
+Both are one-time steps per service name — redeploying the *same* service
+name (e.g. `gcloud run deploy english-tutor ...` again to ship new code)
+reuses the same URL and does not need either repeated. If a *new* service
+name is ever introduced, assume there may be more gating allowlists than
+just these two and check rather than stopping at the first one found.
+
 ## Failure visibility
 
-Three places where a failure is deliberately *not* fatal to the conversation,
-and what tells the learner about it instead — see `docs/AUDIT_LEDGER.md`
-(F-001..F-003) for the full reasoning:
+Places where a failure is deliberately *not* fatal to the surrounding flow,
+and what tells the user about it instead — see `docs/AUDIT_LEDGER.md`
+(F-001..F-003, F-005, F-008) for the full reasoning:
 
 - **History fails to load**: shown as its own "could not load your progress"
   screen, never as an empty calendar — a read failure and a genuinely new
@@ -182,6 +229,14 @@ and what tells the learner about it instead — see `docs/AUDIT_LEDGER.md`
 - **Settings edited mid-conversation**: the dialog now knows whether a
   session is actually live (`TutorScreen`'s `onLiveChange` prop) and warns
   that changes apply next time, rather than assuming one is never in progress.
+- **Sign-in fails after the redirect back from Google**: caught by
+  `getRedirectResult(auth)` on mount in `App.tsx` and shown through the same
+  error banner, instead of vanishing into a `console.error` no one but a
+  developer with devtools open would ever see. Sign-in itself uses
+  `signInWithRedirect`, not `signInWithPopup` — the popup version depends on
+  a window the browser is free to block (and does, routinely, under Safari's
+  tracking prevention and ordinary popup-blocker settings) with no
+  observable symptom beyond "nothing happens."
 
 ## Data model
 
