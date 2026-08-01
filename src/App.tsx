@@ -8,7 +8,7 @@ import {
   MessageSquare,
   Volume2,
 } from 'lucide-react';
-import { getRedirectResult, onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
+import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   addDoc,
   collection,
@@ -20,7 +20,7 @@ import {
 } from 'firebase/firestore';
 
 import { cn } from './lib/utils';
-import { auth, db, loginWithGoogle, logout } from './firebase';
+import { auth, db, describeSignInError, loginWithGoogle, logout } from './firebase';
 import { History } from './History';
 import { AdminPanel } from './AdminPanel';
 import { TutorScreen } from './TutorScreen';
@@ -68,6 +68,8 @@ export default function App() {
     deepFailed: boolean;
   } | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [signInError, setSignInError] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
 
   // Kept in a ref as well so the async finalisation path never reads a stale
   // copy after a re-render.
@@ -125,26 +127,24 @@ export default function App() {
     return unsubscribe;
   }, [setLearnerState]);
 
-  // signInWithRedirect navigates away entirely, so any failure (wrong
-  // Firebase config, an unauthorized domain, the user closing the Google
-  // screen) can only be observed here, once, when the app reloads after
-  // Google sends them back. Without this, such a failure is invisible —
-  // the learner just lands back on the sign-in screen with no explanation,
-  // which is exactly the "page just refreshes" symptom this replaces.
-  useEffect(() => {
-    getRedirectResult(auth).catch((err) => {
-      console.error('Sign-in redirect failed', err);
-      const code = (err as { code?: string })?.code;
-      if (code === 'auth/unauthorized-domain') {
-        setSummaryError(
-          "Sign-in isn't set up for this web address yet. This needs to be added to the project's authorized domains — the site owner needs to fix this.",
-        );
-      } else if (code === 'auth/network-request-failed') {
-        setSummaryError('Sign-in failed — check your internet connection and try again.');
-      } else if (code && code !== 'auth/cancelled-popup-request') {
-        setSummaryError('Sign-in did not complete. Please try again.');
-      }
-    });
+  /**
+   * Sign-in errors are surfaced on the sign-in screen itself, where the
+   * learner is actually looking. The original swallowed them into
+   * console.error, so a failed sign-in was indistinguishable from a dead
+   * button.
+   */
+  const handleSignIn = useCallback(async () => {
+    setSignInError(null);
+    setSigningIn(true);
+    try {
+      await loginWithGoogle();
+    } catch (err) {
+      console.error('Sign-in failed', err);
+      // Returns null for "the learner cancelled", which needs no message.
+      setSignInError(describeSignInError(err));
+    } finally {
+      setSigningIn(false);
+    }
   }, []);
 
   const getIdToken = useCallback(async () => {
@@ -439,12 +439,28 @@ export default function App() {
             are working on.
           </p>
           <button
-            onClick={loginWithGoogle}
-            className="w-full flex items-center justify-center gap-2 bg-indigo-600 text-white font-bold py-4 px-6 rounded-2xl hover:bg-indigo-700 transition shadow-md"
+            onClick={() => void handleSignIn()}
+            disabled={signingIn}
+            className="w-full flex items-center justify-center gap-2 bg-indigo-600 text-white font-bold py-4 px-6 rounded-2xl hover:bg-indigo-700 transition shadow-md disabled:opacity-60"
           >
-            <LogIn size={20} />
-            Sign in with Google
+            {signingIn ? (
+              <>
+                <Loader2 size={20} className="animate-spin" />
+                Signing in…
+              </>
+            ) : (
+              <>
+                <LogIn size={20} />
+                Sign in with Google
+              </>
+            )}
           </button>
+
+          {signInError && (
+            <p className="text-sm font-medium text-red-700 bg-red-50 border border-red-200 rounded-2xl p-3 text-left">
+              {signInError}
+            </p>
+          )}
         </div>
       </div>
     );

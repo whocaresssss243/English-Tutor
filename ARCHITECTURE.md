@@ -271,14 +271,37 @@ and what tells the user about it instead — see `docs/AUDIT_LEDGER.md`
 - **Settings edited mid-conversation**: the dialog now knows whether a
   session is actually live (`TutorScreen`'s `onLiveChange` prop) and warns
   that changes apply next time, rather than assuming one is never in progress.
-- **Sign-in fails after the redirect back from Google**: caught by
-  `getRedirectResult(auth)` on mount in `App.tsx` and shown through the same
-  error banner, instead of vanishing into a `console.error` no one but a
-  developer with devtools open would ever see. Sign-in itself uses
-  `signInWithRedirect`, not `signInWithPopup` — the popup version depends on
-  a window the browser is free to block (and does, routinely, under Safari's
-  tracking prevention and ordinary popup-blocker settings) with no
-  observable symptom beyond "nothing happens."
+- **Sign-in fails**: `loginWithGoogle` throws, and `App.tsx` renders
+  `describeSignInError()` on the sign-in screen itself — with specific,
+  actionable copy for a blocked popup, and deliberate silence when the
+  learner simply cancelled. Previously every failure went to `console.error`,
+  so a failed sign-in was indistinguishable from a dead button.
+
+## Sign-in must stay popup-based
+
+`signInWithPopup`, not `signInWithRedirect` — and this is load-bearing, not a
+preference.
+
+Firebase completes the redirect flow through a **cross-origin iframe** pointed
+at `authDomain` (`gen-lang-client-...firebaseapp.com`), while this app is served
+from `english-tutor-...run.app`. Chrome blocks that third-party storage access,
+so `getRedirectResult()` resolves to **null with no error**, the session is
+never finalised, and the learner loops back to the sign-in screen forever. This
+shipped once (see `docs/AUDIT_LEDGER.md` F-012) and is
+[documented by Google](https://firebase.google.com/docs/auth/web/redirect-best-practices),
+whose primary recommendation for apps not on Firebase Hosting is exactly
+`signInWithPopup`.
+
+So: **do not "fix" a popup-blocked report by switching to redirect.** That
+trades a visible, actionable error for a silent loop. If popups ever become
+unacceptable, the real options both make the auth handler same-origin — proxy
+`/__/auth/*` from `server.ts` to the Firebase authDomain, or self-host the
+sign-in helper. Neither is needed while popup works.
+
+More generally, when changing anything in this flow: diagram which **origins**
+it traverses and mark each first- or third-party relative to the serving origin.
+Any third-party hop is a hard dependency on third-party storage being allowed,
+which is increasingly false by default.
 
 ## Data model
 
