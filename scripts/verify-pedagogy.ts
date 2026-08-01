@@ -16,9 +16,15 @@ import {
   selectReviewQueue,
 } from '../src/pedagogy/srs';
 import { computeMetrics, derivedFluencyScore, isGradeable } from '../src/pedagogy/metrics';
-import { EVALUATION_THINKING_BUDGET } from '../src/pedagogy/evaluation';
+import {
+  EVALUATION_THINKING_BUDGET,
+  QUICK_MODEL,
+  QUICK_THINKING_BUDGET,
+} from '../src/pedagogy/evaluation';
 import { applyEvaluation, defaultLearnerModel, hydrate, localDay } from '../src/pedagogy/learner';
 import { indexToCefr, isWorthCorrecting } from '../src/pedagogy/cefr';
+import { isQuotaError, isSpendCapError } from '../server/quota';
+import { ApiError } from '@google/genai';
 import type { EvaluatedError, EvaluationResult, SkillScores } from '../src/pedagogy/types';
 
 let passed = 0;
@@ -410,21 +416,91 @@ section('Evaluation latency guards');
   // the *cause* can be: if this budget is ever unset or raised without
   // thought, this fails loudly instead of the regression reaching a learner.
   //
-  // This used to be two budgets (a free quick pass plus a capped deep one,
-  // fired in parallel) so the visible wait was ~2s instead of ~5s. Reverted
-  // to a single call: the free tier caps this model at 20 requests/day, so
-  // two calls per conversation meant 10 conversations/day. The owner wanted
-  // 20 conversations/day and was explicit that a several-second wait for the
-  // full scorecard is worth that trade. See evaluation.ts and server.ts for
-  // the fuller account, including a two-model split that was investigated
-  // (a separate-quota model for the fast pass) but not shipped, because the
-  // project's spend cap blocked verifying that model's output quality before
-  // routing any real traffic to it.
+  // The instant card and the deep card now run as two calls fired in
+  // parallel (see App.tsx's handleSessionEnd and server.ts's /api/evaluate
+  // and /api/evaluate/quick), but they do NOT compete for the same 20/day
+  // quota: the instant card runs permanently on QUICK_MODEL, which has its
+  // own separate free-tier quota. The deep card runs on EVALUATION_MODEL and
+  // only falls back to QUICK_MODEL once EVALUATION_MODEL's own quota is
+  // exhausted for the day. See evaluation.ts and server.ts for the fuller
+  // account, including the KNOWN GAP: QUICK_MODEL's output quality has not
+  // been verified against a real transcript, because the project's spend cap
+  // blocked that comparison.
   check(
     'evaluation thinking is capped, never left unbounded',
     EVALUATION_THINKING_BUDGET > 0 && EVALUATION_THINKING_BUDGET <= 2048,
     `got ${EVALUATION_THINKING_BUDGET} (unbounded/large budgets cost minutes, not seconds)`,
   );
+
+  // QUICK_MODEL is what the learner waits on synchronously for the instant
+  // card, and it's also what the deep pass silently falls back to once
+  // EVALUATION_MODEL's daily quota is exhausted. Either way, any thinking
+  // budget above zero here reintroduces the multi-minute wait this section
+  // exists to prevent — so it must be exactly zero, not merely capped.
+  check(
+    'quick model thinking budget is zero, not merely capped',
+    QUICK_THINKING_BUDGET === 0,
+    `got ${QUICK_THINKING_BUDGET}`,
+  );
+  check(
+    'quick model is configured to a real flash-lite model id',
+    typeof QUICK_MODEL === 'string' && QUICK_MODEL.length > 0 && QUICK_MODEL.includes('lite'),
+    `got ${JSON.stringify(QUICK_MODEL)}`,
+  );
+}
+
+// --------------------------------- quota vs spend-cap error classification
+section('Quota vs spend-cap error classification');
+{
+  // The verified, byte-identical spend-cap message text, captured twice
+  // against the real API in the session this fallback was built.
+  const SPEND_CAP_MESSAGE =
+    'Your project has exceeded its monthly spending cap. Please go to AI Studio at https://ai.studio/spend to manage your project spend cap.';
+  // A representative per-model quota message. Not captured against the real
+  // API (the spend cap has blocked inducing a real one all session — see
+  // docs/AUDIT_LEDGER.md F-014) — this is Google's documented shape for this
+  // error family, used to prove the classifier's NEGATIVE case, not a claim
+  // that this exact string has been observed live.
+  const QUOTA_MESSAGE =
+    "Quota exceeded for quota metric 'Generate Content API requests per day' and limit 'GenerateContent request limit per day per project per model' of service 'generativelanguage.googleapis.com'.";
+
+  const spendCap429 = new ApiError({ message: SPEND_CAP_MESSAGE, status: 429 });
+  const quota429 = new ApiError({ message: QUOTA_MESSAGE, status: 429 });
+  const other400 = new ApiError({ message: 'Invalid argument', status: 400 });
+  const plainError = new Error(SPEND_CAP_MESSAGE);
+  const nonError = 'not an Error instance at all';
+
+  // Positive cases.
+  check('a real-shaped spend-cap 429 is recognised as a spend-cap error', isSpendCapError(spendCap429));
+  check('a real-shaped per-model quota 429 is a quota error', isQuotaError(quota429));
+
+  // Negative cases — the complement, asserted explicitly rather than assumed
+  // from the positive case passing.
+  check(
+    'a per-model quota 429 is NOT misclassified as a spend-cap error',
+    !isSpendCapError(quota429),
+  );
+  check('a non-429 ApiError is never a quota error', !isQuotaError(other400));
+  check(
+    'a plain Error (not ApiError) is never a quota error, even with 429-shaped text',
+    !isQuotaError(plainError),
+  );
+  check(
+    'a thrown non-Error value cannot crash the spend-cap check',
+    isSpendCapError(nonError) === false,
+  );
+
+  // The actual decision the deep route makes (server.ts's /api/evaluate):
+  // fall back to QUICK_MODEL only when the error is a quota error that is
+  // NOT the spend cap. Assert the composed decision table, not just the two
+  // helpers in isolation — that's the property that actually matters, and
+  // the one a correct pair of unit checks could still get wired up wrong at
+  // the call site (e.g. swapped && for ||).
+  const shouldFallBack = (err: unknown) => isQuotaError(err) && !isSpendCapError(err);
+  check('spend-cap 429 does NOT trigger the fallback', !shouldFallBack(spendCap429));
+  check('per-model quota 429 DOES trigger the fallback', shouldFallBack(quota429));
+  check('non-quota 400 does NOT trigger the fallback', !shouldFallBack(other400));
+  check('non-ApiError does NOT trigger the fallback', !shouldFallBack(plainError));
 }
 
 console.log(`\n${'─'.repeat(50)}`);

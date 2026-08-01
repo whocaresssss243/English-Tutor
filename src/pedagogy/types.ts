@@ -149,6 +149,25 @@ export interface TranscriptMetrics {
   distinctContentWords: number;
 }
 
+/**
+ * The fast, learner-facing half of the evaluation. Runs on a separate model
+ * with its own quota (QUICK_MODEL in evaluation.ts) so it never competes with
+ * the deep pass's budget — see evaluation.ts for the full reasoning.
+ *
+ * Deliberately tiny: everything needed to show a scorecard the moment a
+ * conversation ends — a level, a sentence of feedback, one thing they did
+ * well — and nothing else.
+ */
+export interface QuickEvaluationResult {
+  /** -1 means "not gradeable" (no/insufficient English). */
+  proficiencyIndex: number;
+  cefr: CefrLevel | null;
+  encouragingFeedback: string;
+  /** A single specific thing they did well. */
+  headlineStrength: string;
+  notGradeableReason?: string;
+}
+
 /** What the LLM evaluator returns. Deliberately excludes anything computable in code. */
 export interface EvaluationResult {
   /** -1 means "not gradeable" (no/insufficient English). */
