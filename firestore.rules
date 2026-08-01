@@ -1,0 +1,67 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        ('email' in request.auth.token && request.auth.token.email == 'lland5021@gmail.com')
+      );
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidSession(data) {
+      return data.size() >= 3 && data.size() <= 8
+        && data.userId is string 
+        && data.day is string && data.day.size() <= 20
+        && (data.createdAt is timestamp || data.createdAt is int);
+    }
+
+    match /users/{userId} {
+      allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow write: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+    }
+
+    match /admins/{userId} {
+      allow read: if isSignedIn();
+    }
+
+    match /sessions/{sessionId} {
+      allow read, list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      
+      allow create: if isSignedIn() 
+        && incoming().userId == request.auth.uid 
+        && isValidSession(incoming());
+        
+      allow update: if isSignedIn() 
+        && (existing().userId == request.auth.uid || isAdmin())
+        && (isAdmin() || (incoming().userId == existing().userId && incoming().diff(existing()).affectedKeys().hasOnly(['score', 'feedback', 'metrics', 'analysis', 'durationSeconds'])));
+        
+      allow delete: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+
+      match /messages/{messageId} {
+        allow read, list: if isSignedIn() && (get(/databases/$(database)/documents/sessions/$(sessionId)).data.userId == request.auth.uid || isAdmin());
+        allow create: if isSignedIn() 
+          && (get(/databases/$(database)/documents/sessions/$(sessionId)).data.userId == request.auth.uid || isAdmin())
+          && incoming().size() >= 3 && incoming().size() <= 4
+          && incoming().role is string && incoming().role.size() <= 10
+          && incoming().content is string && incoming().content.size() <= 100000
+          && (incoming().createdAt is timestamp || incoming().createdAt is int);
+      }
+    }
+  }
+}

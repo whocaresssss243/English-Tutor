@@ -1,0 +1,8 @@
+{
+  "name": "Remix: English Tutor",
+  "description": "An encouraging, warm, and helpful English language tutor that uses clear, gentle Indian English.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": []
+}

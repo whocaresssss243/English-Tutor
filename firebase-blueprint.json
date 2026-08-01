@@ -1,0 +1,86 @@
+{
+  "entities": {
+    "Session": {
+      "title": "Session",
+      "description": "A conversation session between the user and the AI.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "The ID of the user who owns the session." },
+        "day": { "type": "string", "description": "The date string representing the day of the session." },
+        "score": { "type": "number", "description": "The score evaluated by the AI." },
+        "feedback": { "type": "string", "description": "The feedback evaluated by the AI." },
+        "metrics": {
+          "type": "object",
+          "description": "Granular scores for grammar, vocabulary, and fluency.",
+          "properties": {
+            "grammar": { "type": "number" },
+            "vocabulary": { "type": "number" },
+            "fluency": { "type": "number" }
+          }
+        },
+        "analysis": {
+          "type": "object",
+          "description": "Evaluation insights like primary mistake and corrections.",
+          "properties": {
+            "primary_mistake": { "type": "string" },
+            "corrected_response": { "type": "string" },
+            "encouraging_feedback": { "type": "string" }
+          }
+        },
+        "createdAt": { "type": "number", "description": "The timestamp of when the session was created." }
+      },
+      "required": ["userId", "day", "createdAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "A message within a session.",
+      "type": "object",
+      "properties": {
+        "role": { "type": "string", "description": "The role of the message sender (user or model)." },
+        "content": { "type": "string", "description": "The text content of the message." },
+        "createdAt": { "type": "number", "description": "The timestamp of the message." }
+      },
+      "required": ["role", "content", "createdAt"]
+    },
+    "User": {
+      "title": "User",
+      "description": "A user of the application.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "photoURL": { "type": "string" },
+        "lastSeen": { "type": "number" },
+        "customInstructions": { "type": "string" }
+      },
+      "required": ["email"]
+    },
+    "Admin": {
+      "title": "Admin",
+      "description": "A record indicating a user has admin privileges.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" }
+      },
+      "required": ["email"]
+    }
+  },
+  "firestore": {
+    "sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/Session" },
+      "description": "Stores user sessions."
+    },
+    "sessions/{sessionId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Stores messages within a session."
+    },
+    "users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Stores user profiles."
+    },
+    "admins/{userId}": {
+      "schema": { "$ref": "#/entities/Admin" },
+      "description": "Stores admin records."
+    }
+  }
+}
