@@ -176,10 +176,78 @@ first entry, seeded from that sweep.
 
 ---
 
+## 2026-08-01 — production sign-in failure, first real deploy
+
+Context: the owner deployed to Cloud Run (per the deploy tooling above) and
+reported "not letting me sign in, page just refreshes." Investigated by
+actually reproducing it in a browser rather than reasoning from the
+description alone.
+
+### F-005 — Google sign-in used signInWithPopup, which fails under ordinary conditions — FIXED, PARTIALLY VERIFIED
+- **Class**: dependency-default verification at intake — of my own earlier
+  work, not a third-party dependency. The original charter sweep verified
+  identity was enforced SERVER-SIDE (ID token verification, Firestore rules)
+  extensively, but never verified the CLIENT-SIDE mechanism used to obtain
+  that token in the first place actually works under realistic browser
+  conditions.
+- **File**: `src/firebase.ts` (`loginWithGoogle`).
+- **Failure scenario**: reproduced directly — clicked the real sign-in
+  button in a live browser and captured `FirebaseError: Firebase: Error
+  (auth/popup-blocked)`. `signInWithPopup` depends on a popup window the
+  browser is free to block, and commonly does: Safari's Intelligent Tracking
+  Prevention and ordinary popup-blocker settings both interfere with it. The
+  original code's catch block only did `console.error` with no user-facing
+  signal, so a blocked popup looks exactly like "nothing happens" or "the
+  page just refreshes" to anyone not holding devtools open — which is
+  precisely the symptom reported.
+- **Fix**: switched to `signInWithRedirect`, which navigates the whole page
+  instead of opening a window, so there is no popup for a browser to block.
+  Added `getRedirectResult(auth)` on mount in `App.tsx` to catch any error
+  from the redirect flow and surface it through the existing error banner —
+  closing the same silent-failure pattern as F-003, now in the auth path
+  specifically.
+- **Verified by**: `npm run gate` (typecheck + 59 checks + build, exit 0).
+  Reproduced the original `auth/popup-blocked` error live, then confirmed
+  the same click sequence against the fixed code throws no error and issues
+  no popup. NOT verified: full end-to-end OAuth completion — that needs
+  real Google credentials I don't have and shouldn't obtain. Marked
+  partially verified rather than fully verified for that reason; the owner
+  completing one real sign-in after deploy is the remaining check.
+
+### F-006 — the Cloud Run URL I had the owner deploy to was never an authorized Firebase Auth domain — FIXED (config), OPEN (owner action pending)
+- **Class**: dependency-default verification at intake, again — same shape
+  as F-004 (verify the deploy MECHANISM, not just the artifact), applied to
+  a different surface: whether the deployed app's OWN sign-in works at the
+  URL the deploy produces.
+- **File**: the `gcloud run deploy english-tutor ...` command given earlier
+  in this same session.
+- **Failure scenario**: confirmed by reading Firebase's live auth config
+  directly (Identity Toolkit API, not guessed): `authorizedDomains`
+  contained `remix-english-tutor-114712078704.us-west1.run.app` (an older
+  AI Studio deployment of a differently-named service) but not
+  `english-tutor-114712078704.us-west1.run.app` — the domain my own deploy
+  command actually produced, since I named the Cloud Run service
+  `english-tutor` without checking against the existing authorized-domains
+  list first. Sign-in would fail here regardless of the popup-vs-redirect
+  question, because Firebase Auth checks the requesting origin against this
+  list independent of which sign-in method is used.
+- **Fix**: NOT made via API. This project's authorized-domains list serves
+  many other live apps (hercare, biteaze-f-b-consultancy, ca-prep, several
+  more) — a scripted PATCH replacing the array risks silently dropping all
+  of them if anything about the request is even slightly wrong. Gave the
+  owner the Console UI path instead (Authentication → Settings → Authorized
+  domains → Add domain), which can only append, not overwrite.
+- **Verified by**: read the live config directly via
+  `identitytoolkit.googleapis.com/admin/v2/projects/.../config` and
+  confirmed the exact domain string is absent. Not yet verified fixed —
+  status stays OPEN until the owner adds it and confirms sign-in completes.
+
+---
+
 ## Lessons
 
 ```lessons
-findings: 4   folded: 4   filed: 0   reverted: 0
+findings: 6   folded: 6   filed: 0   reverted: 0
 ```
 
 - LESSON class=C-ABSENCE-IS-ADMISSION phase=review severity=MED
@@ -197,3 +265,11 @@ findings: 4   folded: 4   filed: 0   reverted: 0
 - LESSON class=C-UNVERIFIED-DEPLOY-MECHANISM phase=ops severity=MED
   src=firebase.json escape="Handed off a PR recommending 'firebase deploy --only firestore:rules' as the deploy step, verifying only that the rules CONTENT was correct and the rules-before-client ORDER was correct. Never checked whether firebase.json/.firebaserc — the files that let that command run at all — existed in the repo. They didn't; the command failed immediately with 'Not in a Firebase app directory.'"
   gate_missed="The charter sweep covered the diff that shipped in the PR, but the deploy INSTRUCTION given alongside it was never itself swept as a deliverable — 'verify the artifact is correct' and 'verify the mechanism to apply the artifact exists and works' are different checks, and only the first ran. Compounded by a real external bug: firebase-tools' :rules subtarget can silently no-op on a multi-database project while exiting 0, so even a naive fix here could have produced a false-green deploy." generalize="Any handoff instruction of the shape 'run command X to apply artifact Y' needs X itself verified to exist and work in the target environment, not just Y verified to be correct in isolation — a correct artifact with no working delivery path is exactly as undeployed as a wrong one, and looks identical from the artifact's own diff."
+
+- LESSON class=C-CLIENT-AUTH-MECHANISM-UNTESTED phase=review severity=HIGH
+  src=src/firebase.ts:13 escape="loginWithGoogle used signInWithPopup. The original charter sweep verified identity was enforced server-side (ID token verification in server/auth.ts, firestore.rules uid checks) in real depth, but never once exercised the actual sign-in button in a real browser -- so a popup-blocker dependency in the single entry point to the entire app shipped and reached production undetected."
+  gate_missed="'Identity has an enforcing authority' was swept thoroughly for the RECEIVING end (does the server correctly verify a token) but the class never extended to the ISSUING end (can a user actually obtain a token in the first place). Server-side-only auth verification is necessary but not sufficient -- it silently assumes the client-side credential-acquisition step just works, and nothing in tsc or the build catches a browser API being fine at compile time but hostile at runtime." generalize="Any auth flow swept for server-side token verification needs a SEPARATE, explicit check for the client-side credential-acquisition mechanism, exercised in an actual browser, not reasoned about from the SDK call site alone. Popups, third-party cookies, and other browser-policy-gated features are exactly the kind of thing that types and unit tests cannot catch and only a real browser reproduction can."
+
+- LESSON class=C-DEPLOY-OUTPUT-UNCHECKED-AGAINST-DOWNSTREAM-CONFIG phase=ops severity=HIGH
+  src=firebase.json escape="Gave the owner a `gcloud run deploy english-tutor` command without checking the resulting URL (english-tutor-114712078704.us-west1.run.app) against Firebase Auth's existing authorized-domains list first. It wasn't there -- a differently-named older deployment (remix-english-tutor-...) was, but not the one this exact command would produce -- so sign-in was broken from the moment of first deploy, independent of and in addition to the popup bug above."
+  gate_missed="F-004 already established 'verify the deploy mechanism, not just the artifact' as a lesson, but that check stopped at 'does the deploy command run and complete.' It never extended one step further to 'does the ARTIFACT THE DEPLOY PRODUCES (a new URL) satisfy every OTHER system that already has an opinion about which URLs are valid (here, Firebase Auth's allowlist).' The same class recurred at a different layer because the generalization from F-004 wasn't carried far enough." generalize="A deploy that produces a NEW identifier (URL, hostname, service name) must be checked against every other system that maintains its own allowlist/registry of valid identifiers for this app -- auth domain lists, CORS allowlists, webhook allowlists, DNS -- before declaring the deploy command itself sufficient. 'The deploy succeeded' and 'the deployed thing is reachable/usable by every dependent system' are different claims."

@@ -165,11 +165,32 @@ bug above. Firebase Console → Firestore Database → select the
 Rules tab → confirm "Last published" is recent and the shown rules match
 `firestore.rules` in this repo.
 
+### Deploying the app itself — checklist
+
+`gcloud run deploy <service-name> --source=. ...` creates a URL of the shape
+`<service-name>-<project-number>.<region>.run.app`. That URL is **not**
+automatically usable for sign-in — Firebase Auth checks the request's origin
+against a project-wide allowlist, and a brand-new service name produces a
+brand-new URL that will not be on it (see `docs/AUDIT_LEDGER.md` F-006 — this
+happened on the first real deploy). Before or immediately after deploying a
+service under a new name:
+
+1. Firebase Console → Authentication → Settings → Authorized domains → Add
+   domain → the exact `.run.app` URL the deploy printed.
+2. This project's authorized-domains list is shared with several other apps
+   under the same Firebase project. Only ever **add** a domain there — never
+   script a bulk update to that list, since a mistake in the request body
+   would silently break sign-in for everything else on it too.
+
+This is a one-time step per service name — redeploying the *same* service
+name (e.g. `gcloud run deploy english-tutor ...` again to ship new code)
+reuses the same URL and does not need this repeated.
+
 ## Failure visibility
 
-Three places where a failure is deliberately *not* fatal to the conversation,
-and what tells the learner about it instead — see `docs/AUDIT_LEDGER.md`
-(F-001..F-003) for the full reasoning:
+Places where a failure is deliberately *not* fatal to the surrounding flow,
+and what tells the user about it instead — see `docs/AUDIT_LEDGER.md`
+(F-001..F-003, F-005) for the full reasoning:
 
 - **History fails to load**: shown as its own "could not load your progress"
   screen, never as an empty calendar — a read failure and a genuinely new
@@ -182,6 +203,14 @@ and what tells the learner about it instead — see `docs/AUDIT_LEDGER.md`
 - **Settings edited mid-conversation**: the dialog now knows whether a
   session is actually live (`TutorScreen`'s `onLiveChange` prop) and warns
   that changes apply next time, rather than assuming one is never in progress.
+- **Sign-in fails after the redirect back from Google**: caught by
+  `getRedirectResult(auth)` on mount in `App.tsx` and shown through the same
+  error banner, instead of vanishing into a `console.error` no one but a
+  developer with devtools open would ever see. Sign-in itself uses
+  `signInWithRedirect`, not `signInWithPopup` — the popup version depends on
+  a window the browser is free to block (and does, routinely, under Safari's
+  tracking prevention and ordinary popup-blocker settings) with no
+  observable symptom beyond "nothing happens."
 
 ## Data model
 
