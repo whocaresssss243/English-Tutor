@@ -49,6 +49,19 @@ re-add it for some new reason, test against a live token mint call first, not
 just against the SDK's doc examples (which show it in isolation, never
 combined with `tools`).
 
+**The Live config also sets `thinkingConfig: { thinkingBudget: 0 }`**, on the
+same principle as `EVALUATION_THINKING_BUDGET` below — but this one was
+missing for a full session's worth of deploys before being noticed. Without
+it, some responses' `outputAudioTranscription` leaked the model's raw internal
+reasoning ("`<thought>`...") into the live on-screen transcript. Confirmed by
+scripting a real Live connection with the assembled prompt against the actual
+model. **Not confirmed fully fixed**: the leak recurred in 1 of 3 identical
+test runs even with the budget at zero — see `docs/AUDIT_LEDGER.md` F-016.
+If a learner ever reports the tutor "saying strange things" or the live
+transcript showing text that isn't spoken dialogue, this is the first place
+to look, and the fix likely needs to go further than a thinking budget alone
+(e.g. filtering any transcription chunk that starts with `<thought`).
+
 ## The tutoring brain
 
 Four pieces, in `src/pedagogy/`:
