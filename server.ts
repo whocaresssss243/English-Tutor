@@ -137,6 +137,19 @@ async function startServer() {
                 inputAudioTranscription: {},
                 outputAudioTranscription: {},
                 tools: [{ functionDeclarations: TUTOR_TOOLS }],
+                // Without this, the model's internal reasoning (technique
+                // selection — recast vs. elicit vs. explicit correction) leaks
+                // into the output transcription as raw "<thought>...</thought>"
+                // text, verified directly against the real API: a two-turn
+                // test conversation with no thinkingConfig produced a reply
+                // whose transcript opened with several sentences of exposed
+                // reasoning before the actual spoken reply. Disabling thinking
+                // entirely removed the leak with no drop in correction
+                // quality on the same test (still recast correctly turn over
+                // turn) — this is a live, real-time voice call, so unlike the
+                // evaluation calls a small budget isn't worth the latency;
+                // zero is the right value here, not just a cap.
+                thinkingConfig: { thinkingBudget: 0 },
                 // Long conversations are the goal, so compress context rather
                 // than letting the session die at the window limit.
                 contextWindowCompression: {

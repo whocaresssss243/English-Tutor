@@ -648,6 +648,73 @@ keep on using it for even more."*
 
 ---
 
+## 2026-08-02 — owner reported in-conversation correction feels absent; found two real issues by testing the live model directly
+
+Context: owner reported the tutor "is not correcting the grammar in the
+conversation itself in each turn... just telling at the end." Rather than
+edit the prompt from a re-read of its text (guessed-and-shipped is exactly
+the failure mode already named in this ledger, F-011/F-013/F-014), the new
+API key (F-014) meant a real Live connection could finally be scripted and
+tested directly — first time this session that was possible. Two turns of a
+synthetic conversation with clear past-tense errors were sent through the
+actual deployed prompt against the real `gemini-3.1-flash-live-preview`
+model, reading the model's actual spoken output via `outputAudioTranscription`.
+
+### F-016 — RECAST corrections were real but imperceptible; thinking sometimes leaks into the live transcript
+- **Class**: C-VERIFIED-IN-UNREPRESENTATIVE-ENVIRONMENT (a prompt-text read is
+  not evidence of live-model behavior — see this same class from earlier in
+  this ledger, re-instantiated here on a different surface), plus a fresh
+  finding (thinking leak) neither searched for nor expected going in.
+- **File**: `src/pedagogy/prompt.ts` (CORRECTION POLICY §1, RECAST), `server.ts`
+  (`/api/live-token`'s `liveConnectConstraints.config`).
+- **Finding 1 — CONFIRMED, fixed and re-verified**: the tutor DOES recast
+  almost every turn with an error, exactly as the prompt already instructed —
+  this was never actually silent. But the original wording explicitly
+  optimized for the fix being *undetectable* ("invisible to them as 'a
+  correction'"), so from the learner's side it reads as ordinary conversation
+  with no correction happening at all — a design goal working exactly as
+  written, but the wrong goal for what the owner actually wants. Reworded
+  RECAST to require the correction be audible/noticeable while still
+  non-disruptive (no announcement, no pause). Re-tested against the real
+  model on the same two-turn transcript: corrected forms ("WENT", "BOUGHT")
+  now land with clear stress inside natural-sounding replies.
+- **Finding 2 — CONFIRMED present, mitigation applied, NOT confirmed reliable**:
+  independently, some responses' `outputAudioTranscription` contained the
+  model's raw internal reasoning (`<thought` ... several sentences of
+  technique-selection deliberation ... then the actual reply), which the app
+  renders live on screen (`TutorScreen.tsx`'s live transcript) — a real
+  learner would see this raw reasoning text appear mid-conversation. Root
+  cause: `/api/live-token`'s Live model config had NO `thinkingConfig` at
+  all (unlike every evaluation call in this codebase, which sets one
+  explicitly) — confirmed by reading the live route in `server.ts` directly.
+  Added `thinkingConfig: { thinkingBudget: 0 }`, matching this codebase's
+  standing rule for any user-facing call. **This is NOT confirmed to fully
+  eliminate the leak**: across 3 back-to-back identical test runs WITH the
+  budget set to 0, the leak occurred in one full run (both turns) and was
+  absent in the other two — a sample of 3 is not enough to claim a fix, only
+  enough to say the mitigation is reasonable and the defect is real.
+  Whether this is also being SPOKEN aloud as audio (not just written to the
+  transcript) was not verified — that needs decoding the actual audio bytes,
+  not just reading the transcription text, and was out of scope for this
+  pass given the owner's actual ask was about correction, not this
+  side-finding.
+- **What is explicitly NOT verified**: neither finding has been tested in a
+  real microphone-and-speakers conversation — only via a scripted text-turn
+  simulation of the same Live connection the app itself opens. The
+  scripted test proves the model CAN behave as intended under these exact
+  conditions; it does not prove real spoken input (with disfluency, filler
+  words, background noise) triggers the same behavior at the same rate.
+- **Verified by**: `npm run gate` (typecheck + 72 checks + build) exit 0.
+  Finding 1's fix verified via 3 live API test conversations (2 before the
+  wording change showing invisible-but-present recasts, 1 after showing
+  audible recasts) using the now-working key against the real deployed
+  model and the real assembled prompt — not the prior key, which never
+  allowed this. Finding 2 explicitly reported as PARTIALLY mitigated, not
+  fixed, per the sampling above — flagged rather than rounded up to "fixed"
+  the way F-011 was shipped without checking its own quota cost.
+
+---
+
 ## Lessons
 
 ```lessons
