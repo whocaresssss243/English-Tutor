@@ -648,10 +648,77 @@ keep on using it for even more."*
 
 ---
 
+## 2026-08-02 — owner reported in-conversation correction feels absent; found two real issues by testing the live model directly
+
+Context: owner reported the tutor "is not correcting the grammar in the
+conversation itself in each turn... just telling at the end." Rather than
+edit the prompt from a re-read of its text (guessed-and-shipped is exactly
+the failure mode already named in this ledger, F-011/F-013/F-014), the new
+API key (F-014) meant a real Live connection could finally be scripted and
+tested directly — first time this session that was possible. Two turns of a
+synthetic conversation with clear past-tense errors were sent through the
+actual deployed prompt against the real `gemini-3.1-flash-live-preview`
+model, reading the model's actual spoken output via `outputAudioTranscription`.
+
+### F-016 — RECAST corrections were real but imperceptible; thinking sometimes leaks into the live transcript
+- **Class**: C-VERIFIED-IN-UNREPRESENTATIVE-ENVIRONMENT (a prompt-text read is
+  not evidence of live-model behavior — see this same class from earlier in
+  this ledger, re-instantiated here on a different surface), plus a fresh
+  finding (thinking leak) neither searched for nor expected going in.
+- **File**: `src/pedagogy/prompt.ts` (CORRECTION POLICY §1, RECAST), `server.ts`
+  (`/api/live-token`'s `liveConnectConstraints.config`).
+- **Finding 1 — CONFIRMED, fixed and re-verified**: the tutor DOES recast
+  almost every turn with an error, exactly as the prompt already instructed —
+  this was never actually silent. But the original wording explicitly
+  optimized for the fix being *undetectable* ("invisible to them as 'a
+  correction'"), so from the learner's side it reads as ordinary conversation
+  with no correction happening at all — a design goal working exactly as
+  written, but the wrong goal for what the owner actually wants. Reworded
+  RECAST to require the correction be audible/noticeable while still
+  non-disruptive (no announcement, no pause). Re-tested against the real
+  model on the same two-turn transcript: corrected forms ("WENT", "BOUGHT")
+  now land with clear stress inside natural-sounding replies.
+- **Finding 2 — CONFIRMED present, mitigation applied, NOT confirmed reliable**:
+  independently, some responses' `outputAudioTranscription` contained the
+  model's raw internal reasoning (`<thought` ... several sentences of
+  technique-selection deliberation ... then the actual reply), which the app
+  renders live on screen (`TutorScreen.tsx`'s live transcript) — a real
+  learner would see this raw reasoning text appear mid-conversation. Root
+  cause: `/api/live-token`'s Live model config had NO `thinkingConfig` at
+  all (unlike every evaluation call in this codebase, which sets one
+  explicitly) — confirmed by reading the live route in `server.ts` directly.
+  Added `thinkingConfig: { thinkingBudget: 0 }`, matching this codebase's
+  standing rule for any user-facing call. **This is NOT confirmed to fully
+  eliminate the leak**: across 3 back-to-back identical test runs WITH the
+  budget set to 0, the leak occurred in one full run (both turns) and was
+  absent in the other two — a sample of 3 is not enough to claim a fix, only
+  enough to say the mitigation is reasonable and the defect is real.
+  Whether this is also being SPOKEN aloud as audio (not just written to the
+  transcript) was not verified — that needs decoding the actual audio bytes,
+  not just reading the transcription text, and was out of scope for this
+  pass given the owner's actual ask was about correction, not this
+  side-finding.
+- **What is explicitly NOT verified**: neither finding has been tested in a
+  real microphone-and-speakers conversation — only via a scripted text-turn
+  simulation of the same Live connection the app itself opens. The
+  scripted test proves the model CAN behave as intended under these exact
+  conditions; it does not prove real spoken input (with disfluency, filler
+  words, background noise) triggers the same behavior at the same rate.
+- **Verified by**: `npm run gate` (typecheck + 72 checks + build) exit 0.
+  Finding 1's fix verified via 3 live API test conversations (2 before the
+  wording change showing invisible-but-present recasts, 1 after showing
+  audible recasts) using the now-working key against the real deployed
+  model and the real assembled prompt — not the prior key, which never
+  allowed this. Finding 2 explicitly reported as PARTIALLY mitigated, not
+  fixed, per the sampling above — flagged rather than rounded up to "fixed"
+  the way F-011 was shipped without checking its own quota cost.
+
+---
+
 ## Lessons
 
 ```lessons
-findings: 17   folded: 17   filed: 0   reverted: 1
+findings: 19   folded: 19   filed: 0   reverted: 1
 ```
 
 - LESSON class=C-ABSENCE-IS-ADMISSION phase=review severity=MED
@@ -729,3 +796,11 @@ findings: 17   folded: 17   filed: 0   reverted: 1
 - LESSON class=C-DESTRUCTIVE-STEP-UNGATED-IN-CHAIN phase=ops severity=HIGH
   src=docs/AUDIT_LEDGER.md#f-015 escape="A branch-switch attempt was written as one chained shell command: two fallback checkout attempts (joined by ||, then ;) followed by `git reset --hard origin/main && git checkout -b ...`. Both checkouts failed for unrelated, individually-harmless reasons; because they were joined with ; rather than &&, their failure did not stop the chain, and git reset --hard ran unconditionally, discarding every uncommitted change in the working tree seconds after this session's own git-safety rule ('run git status before any command that could discard uncommitted work') was not applied to it."
   gate_missed="That git-safety rule was written for a single command considered on its own merits ('is THIS command risky') and was applied that way to the checkout attempts, which looked safe (checkout refuses to clobber uncommitted changes by default). It was never applied to the CHAIN as a composite unit, so the one genuinely destructive command in the chain -- added as a same-branch cleanup step, not the point of the command -- got none of the scrutiny a standalone `git reset --hard` would have received." generalize="Before running ANY shell command chain (&&, ||, ;) that contains a destructive step (reset --hard, checkout ., clean -f, rm -rf, force push) anywhere in it, evaluate the destructive step as if it were being run standalone, INCLUDING under every combination of earlier-step success/failure -- a command joined with ; runs regardless of what came before, and even && / || chains can reach a later step through a path that wasn't the one considered safe. When in doubt, split the chain and run the destructive step alone, after its own explicit git status check, never bundled with recovery/fallback logic for an unrelated failure."
+
+- LESSON class=C-SURFACE-NOT-ENUMERATED phase=build severity=MED
+  src=server.ts#live-token escape="EVALUATION_THINKING_BUDGET and QUICK_THINKING_BUDGET both established 'never leave a user-facing Gemini call's thinking budget at its default' as a hard rule in this codebase, each with its own regression guard in scripts/verify-pedagogy.ts. The THIRD Gemini call in the same file -- /api/live-token's liveConnectConstraints.config, arguably the most latency- and UX-sensitive of the three since it is a live voice call -- was never swept for the same invariant, and shipped with no thinkingConfig at all for an entire session's worth of deploys, until a learner-facing symptom (raw reasoning leaking into the live transcript) surfaced it."
+  gate_missed="Both prior thinking-budget fixes were verified thoroughly on their OWN call site (A/B latency benchmarks, falsified regression guards) but neither one asked 'what OTHER Gemini calls exist in this file, and does this same invariant apply to them too.' The class was learned twice (F-011's deep pass, then its QUICK_MODEL sibling) without ever being generalized into 'every model call in server.ts', so the third, structurally different call (Live/bidi rather than generateContent) was invisible to the pattern." generalize="When a fix establishes 'always set X explicitly on every call of type Y' as an invariant, grep the whole codebase for every call of type Y before considering the fix complete -- not just the call site that prompted it. An invariant proven at one call site and never checked against its siblings is exactly as unenforced as one that was never written down, and the siblings are usually structurally different enough (REST vs. bidi/streaming, here) that they don't turn up by code-search convenience, only by a deliberate sweep."
+
+- LESSON class=C-VERIFIED-IN-UNREPRESENTATIVE-ENVIRONMENT phase=build severity=MED
+  src=src/pedagogy/prompt.ts#recast escape="The RECAST correction technique was designed and shipped (PR#4, this same ledger) by reading and reasoning about the prompt TEXT -- never against the real Live model, because no working API key existed to test it with. The design explicitly optimized for the correction being 'invisible... it just sounds like natural conversation', which is exactly what shipped and exactly what the model did -- but from a real learner's side, an undetectable correction is indistinguishable from no correction at all, which is what got reported: 'it is not correcting... just telling at the end.'"
+  gate_missed="This ledger already named this exact class after the signInWithPopup/signInWithRedirect incident (a fresh-context browser reproduction differed from the user's real one) but the generalization stopped at 'browser reproduction environments' -- it was never extended to 'a prompt's intended effect, reasoned about from its own text, is also an unrepresentative environment relative to how a real model actually behaves under it.' The first working key this session (F-014) made a real test possible for the first time, and the very first real test immediately overturned an assumption that had shipped confidently on text-reading alone." generalize="A prompt's own wording is not evidence of the deployed model's behavior under it, no matter how carefully reasoned -- treat 'I read the instruction and it says X' with the same suspicion as 'I read the code and it does X' elsewhere in this ledger. Any prompt change whose success criterion is about a live model's BEHAVIOR (not just its assembly/plumbing, which tsc already covers) needs to be tested against the real model before being called done, using a scripted conversation through the actual connection mechanism (Live/bidi here, not a substitute generateContent call) wherever a working credential makes that possible."
